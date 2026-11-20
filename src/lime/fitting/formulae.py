@@ -10,6 +10,12 @@ sqrt2 = np.sqrt(2)
 k_gFWHM = 2 * np.sqrt(2 * np.log(2))   # Gaussian FWHM = k_gFWHM * sigma
 k_eFWHM = 2 * np.log(2)                # Exponential FWHM = k_eFWHM / alpha
 
+tiny = 1.0e-15
+
+c_CGS = 2.99792458e10   # Speed of light (cm/s)
+m_e_CGS = 9.1094e-28    # Electron mass (g)
+e_CGS = 4.8032e-10      # Electron charge (esu)
+
 
 # ---------- Curves theoretical formulas
 def gaussian_model(x, amp, center, sigma):
@@ -52,6 +58,51 @@ def pseudo_power_model(x, amp, center, sigma, alpha, frac):
     """PP(x) = f G(x) + (1-f) P(x; a=amp, b=sigma, c=center)"""
     return (frac * gaussian_model(x, amp, center, sigma)
             + (1 - frac) * broken_powerlaw_model(x, amp, sigma, center, alpha))
+
+
+def voigt_tau(wave_arr, lambda_0, osc_str, gamma, z, b, logN):
+
+    """
+    Optical depth of an ionic transition following VoigtFit ``voigt.Voigt``.
+
+    The optical depth is computed as :math:`\\tau = K N H(a, x)`, where the Voigt-Hjerting function
+    :math:`H(a, x) = Re[w(x + ia)]` is computed from the Faddeeva function (VoigtFit uses the Tepper-Garcia
+    approximation).
+
+    Parameters
+    ----------
+    wave_arr : numpy.ndarray
+        Observed wavelength array in Angstroms.
+    lambda_0 : float
+        Rest frame wavelength of the transition in Angstroms.
+    osc_str : float
+        Transition oscillator strength.
+    gamma : float
+        Transition damping constant in s^-1 (the ``trans_prob`` column in the LiMe database).
+    z : float
+        Redshift of the absorbing component.
+    b : float
+        Doppler parameter in km/s.
+    logN : float
+        Column density in log10(cm^-2).
+
+    Returns
+    -------
+    numpy.ndarray
+        Optical depth at the ``wave_arr`` wavelengths.
+    """
+
+    # Doppler parameter in cm/s
+    b_cgs = max(tiny, b) * 1e5
+
+    # Frequency offset and damping parameter in Doppler units
+    x = (c_CGS / b_cgs) * (1.0 - lambda_0 * (1 + z) / wave_arr)
+    a = lambda_0 * 1e-8 * gamma / (4 * np.pi * b_cgs)
+
+    # Optical depth constant
+    k_tau = np.sqrt(np.pi) * e_CGS * e_CGS * osc_str * lambda_0 * 1e-8 / (m_e_CGS * c_CGS * b_cgs)
+
+    return k_tau * np.power(10.0, logN) * wofz(x + 1j * a).real
 
 
 # ---------- FWHM theoretical formulas
@@ -132,3 +183,5 @@ PROFILES = {'g':  LineProfile(('amp', 'center', 'sigma'),                    gau
             'pp': LineProfile(('amp', 'center', 'sigma', 'alpha', 'frac'),   pseudo_power_area, pp_FWHM),
             'p':  LineProfile(('a', 'b', 'c', 'alpha'),                      power_area,        p_FWHM),
             'e':  LineProfile(('amp', 'center', 'alpha'),                    exp_area,          e_FWHM)}
+
+_AMP_EXPORT_PROFILES = ('g', 'l')

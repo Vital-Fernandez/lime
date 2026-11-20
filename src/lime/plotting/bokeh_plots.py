@@ -7,7 +7,8 @@ from lime.transitions import label_decomposition, Line
 from lime.plotting.format import theme
 from lime.plotting.plots import frame_mask_switch, line_profile_generator
 from lime.plotting.utils import color_selector, _NO_FIG
-from lime.io import check_file_dataframe, LiMe_Error
+from lime.io import LiMe_Error
+from lime.tools import check_file_dataframe
 from lime.plotting.utils import parse_bands_arguments
 from lime.fitting.lines import profiles_computation, linear_continuum_computation
 
@@ -940,7 +941,7 @@ class BokehFigures(BokehMaskSelection):
                           color=theme.colors['inspection_uncertainty'])
 
             # Plot the fittings
-            if include_fits and self._spec.frame.size > 0:
+            if include_fits and self._spec.frame is not None:
 
                 # Do not include the legend as the labels are necessary for mplcursors
                 legend_check = False

@@ -5,10 +5,11 @@ from pandas import isnull
 from matplotlib import pyplot as plt, gridspec, patches, rc_context, colors, lines as mlines, figure
 from pathlib import Path
 
-from lime.io import check_file_dataframe, load_spatial_mask, LiMe_Error, _LOG_COLUMNS_LATEX
-from lime.tools import PARAMETER_LATEX_DICT, unique_line_arr, cropping_spectrum
+from lime.io import load_spatial_mask, LiMe_Error, _LOG_COLUMNS_LATEX, assign_frame_kind
+from lime.tools import PARAMETER_LATEX_DICT, unique_line_arr, opacity_line_arr, cropping_spectrum, check_file_dataframe, pd_get
 from lime.transitions import format_line_mask_option, Line, label_decomposition
 from lime.fitting.lines import c_KMpS, profiles_computation, linear_continuum_computation, PROFILE_FUNCTIONS
+from lime.fitting.ionic import opacity_profiles_computation
 
 from lime.plotting.format import theme, latex_science_float, spectrum_figure_labels
 from lime.plotting.utils import parse_bands_arguments, color_selector, PlotAccessor, _NO_FIG, label_maker
@@ -61,6 +62,32 @@ def mplcursors_legend(line, log, latex_label, norm_flux, units_wave, units_flux)
     sigma_vel = r'{:.1f}'.format(log.loc[line, 'sigma_vel'])
     sigma_vel_err = r'{:.1f}'.format(log.loc[line, 'sigma_vel_err'])
     legend_text += r'$\sigma_{{g}} = {}\pm{}\,\frac{{km}}{{s}}$'.format(sigma_vel, sigma_vel_err)
+
+    return legend_text
+
+
+def mplcursors_legend_opacity(line, log, latex_label):
+
+    legend_text = latex_label + '\n'
+
+    logN = r'{:.2f}'.format(log.loc[line, 'logN'])
+    logN_err = r'{:.2f}'.format(log.loc[line, 'logN_err'])
+    legend_text += r'$log(N) = {}\pm{}$'.format(logN, logN_err) + '\n'
+
+    b = r'{:.1f}'.format(log.loc[line, 'b'])
+    b_err = r'{:.1f}'.format(log.loc[line, 'b_err'])
+    legend_text += r'$b = {}\pm{}\,\frac{{km}}{{s}}$'.format(b, b_err) + '\n'
+
+    v_r = r'{:.1f}'.format(log.loc[line, 'v_r'])
+    v_r_err = r'{:.1f}'.format(log.loc[line, 'v_r_err'])
+    legend_text += r'$v_{{r}} = {}\pm{}\,\frac{{km}}{{s}}$'.format(v_r, v_r_err)
+
+    # Covering fraction if fitted
+    fcov = pd_get(log, line, 'fcov', nan_to_none=True)
+    if fcov is not None:
+        fcov_err = pd_get(log, line, 'fcov_err', nan_to_none=True)
+        fcov_err = r'{:.2f}'.format(fcov_err) if fcov_err is not None else '-'
+        legend_text += '\n' + r'$f_{{cov}} = {:.2f}\pm{}$'.format(fcov, fcov_err)
 
     return legend_text
 
@@ -346,7 +373,7 @@ def spec_plot(ax, spec, rest_frame=False, show_profiles=True, log_scale=False):
     ax.step(wave_plot / z_corr, flux_plot * z_corr, where='mid', color=theme.colors['fg'], linewidth=theme.plt['spectrum_width'])
 
     # Plot the fittings
-    if show_profiles and spec.frame.size > 0:
+    if show_profiles and spec.frame is not None:
         mplcursor_list = []
         for line_label in unique_line_arr(spec.frame):
             line = Line.from_transition(line_label, data_frame=spec.frame)
@@ -853,8 +880,12 @@ class Plotter:
 def mplcursor_parser(mpl_key_list, lines_frame, norm_flux, units_wave, units_flux):
 
     if mplcursors_check and len(mpl_key_list) > 0:
+        opacity_check = assign_frame_kind(lines_frame) == 'opacity'
         for i, (label, latex, curve_plt) in enumerate(mpl_key_list):
-            label_complex = mplcursors_legend(label, lines_frame, latex, norm_flux, units_wave, units_flux)
+            if opacity_check:
+                label_complex = mplcursors_legend_opacity(label, lines_frame, latex)
+            else:
+                label_complex = mplcursors_legend(label, lines_frame, latex, norm_flux, units_wave, units_flux)
             mplcursors.cursor(curve_plt).connect("add", lambda sel, label=label_complex: sel.annotation.set_text(label))
 
     return
@@ -1016,6 +1047,112 @@ def spec_profile_plotter(ax, line_i, z_corr, redshift, norm_flux):
 
     else:
         mplcursor_list = [(line_i.label, line_i.latex_label, curve_plot)]
+
+    return mplcursor_list
+
+
+def opacity_band_indexing(lines_frame, line_label, wave_plot, redshift, n_pad=10):
+
+    # Bands in the observed frame from the line redshift (the spectrum one if it is not available)
+    z_line = pd_get(lines_frame, line_label, 'z_line', nan_to_none=True)
+    z_line = redshift if z_line is None else z_line
+    band_arr = lines_frame.loc[line_label, 'w1':'w6'].to_numpy(dtype=float)
+    idcs_bands = np.searchsorted(wave_plot, band_arr * (1 + z_line))
+
+    # Missing continua bands are replaced by a padding of n_pad pixels around the line band
+    if np.isnan(band_arr[:2]).any():
+        idcs_bands[:2] = max(idcs_bands[2] - n_pad, 0)
+    if np.isnan(band_arr[4:]).any():
+        idcs_bands[4:] = min(idcs_bands[3] + n_pad, wave_plot.size)
+
+    return idcs_bands
+
+
+def opacity_group_labels(lines_frame, line_label):
+
+    # Single line or all the transitions in its group
+    group_label = lines_frame.at[line_label, 'group_label']
+    if group_label == 'none':
+        return np.array([line_label])
+
+    return lines_frame.index[lines_frame['group_label'] == group_label].to_numpy()
+
+
+def opacity_latex_label(lines_frame, line_label):
+
+    return '+'.join(lines_frame.loc[opacity_group_labels(lines_frame, line_label), 'latex_label'])
+
+
+def opacity_label_parser(label, bands, lines_frame):
+
+    # Only lines measured in an opacity frame (a user bands table follows the default workflow)
+    if (bands is not None) or (lines_frame is None) or (lines_frame.index.size == 0):
+        return None
+    if assign_frame_kind(lines_frame) != 'opacity':
+        return None
+
+    # Last measurement by default. The label can be any transition from the group or the group label itself
+    label = lines_frame.index[-1] if label is None else label
+    if label in lines_frame.index:
+        group_label = lines_frame.at[label, 'group_label']
+    elif label in lines_frame['group_label'].to_numpy():
+        group_label = label
+    else:
+        return None
+
+    # The group is labelled by its first transition
+    if group_label == 'none':
+        return label
+
+    return lines_frame.index[lines_frame['group_label'] == group_label][0]
+
+
+def opacity_profile_plotter(ax, line_label, lines_frame, wave_plot, z_corr, redshift, norm_flux, units_wave, lsf=None,
+                            full_window=False):
+
+    # Pixels in the line central band (or the complete line window)
+    idcs_bands = opacity_band_indexing(lines_frame, line_label, wave_plot, redshift)
+    if idcs_bands[3] - idcs_bands[2] < 2:
+        _logger.warning(f'The {line_label} band plot interval contains less than 2 pixels')
+        return []
+    idx_0, idx_f = (idcs_bands[0], idcs_bands[5]) if full_window else (idcs_bands[2], idcs_bands[3])
+
+    # Compute the profile arrays (normalized flux with the continuum at 1)
+    comp_labels, comps_arr, total_arr = opacity_profiles_computation(lines_frame, wave_plot, idx_0, idx_f, units_wave, lsf)
+    wave_array = wave_plot[idx_0:idx_f]
+
+    # Only the transitions with their center in the line band are plotted individually
+    if full_window and (len(comp_labels) > 0):
+        lambda_obs = (lines_frame.loc[comp_labels, 'wavelength'].to_numpy(dtype=float) *
+                      (1 + lines_frame.loc[comp_labels, 'z_line'].to_numpy(dtype=float)))
+        idcs_comps = (lambda_obs >= wave_plot[idcs_bands[2]]) & (lambda_obs <= wave_plot[idcs_bands[3] - 1])
+        comp_labels, comps_arr = list(np.array(comp_labels)[idcs_comps]), comps_arr[idcs_comps]
+
+    # Plot Continuum
+    ax.plot(wave_array/z_corr, np.full(wave_array.size, z_corr / norm_flux),
+            color=theme.colors['cont'], linestyle='--', linewidth=0.5)
+
+    # Combined component
+    observations = pd_get(lines_frame, line_label, 'observations', nan_to_none=True) or 'no'
+    line_format = color_selector(line_label, observations, 0, n_comps=1,
+                                 scale_dict=theme.plt, colors_dict=theme.colors)
+    curve_plot = ax.plot(wave_array / z_corr, total_arr * z_corr / norm_flux, **line_format)
+
+    # Individual transitions
+    if len(comp_labels) > 1:
+
+        mplcursor_list = []
+        for j, comp_label in enumerate(comp_labels):
+            observations = pd_get(lines_frame, comp_label, 'observations', nan_to_none=True) or 'no'
+            line_format = color_selector(comp_label, observations, j, n_comps=len(comp_labels),
+                                         scale_dict=theme.plt, colors_dict=theme.colors)
+            curve_plot = ax.plot(wave_array/z_corr, comps_arr[j] * z_corr / norm_flux, **line_format)
+
+            mplcursor_list.append((comp_label, lines_frame.at[comp_label, 'latex_label'], curve_plot))
+
+    else:
+        comp_label = comp_labels[0] if len(comp_labels) == 1 else line_label
+        mplcursor_list = [(comp_label, lines_frame.at[comp_label, 'latex_label'], curve_plot)]
 
     return mplcursor_list
 
@@ -1241,6 +1378,43 @@ def spec_components_plotter(ax, wave_plot, flux_plot, z_corr, pred_arr, conf_arr
     return
 
 
+def opacity_residual_plotter(axis, line_label, lines_frame, wave_plot, flux_plot, err_plot, idcs_bands, z_corr,
+                             norm_flux, units_wave, lsf=None, scale_dict=theme.plt):
+
+    # Line window
+    idcs_win = slice(idcs_bands[0], idcs_bands[5])
+    x, y = wave_plot[idcs_win], flux_plot[idcs_win]
+
+    # Compute the profile array (normalized flux with the continuum at 1)
+    comb_array = opacity_profiles_computation(lines_frame, wave_plot, idcs_bands[0], idcs_bands[5], units_wave, lsf)[2]
+
+    # Lower plot residual
+    label_residual = r'$\frac{F_{obs} - F_{fit}}{F_{cont}}$'
+    residual = y * norm_flux - comb_array
+    axis.step(x / z_corr, residual * z_corr, where='mid', color=theme.colors['fg'],
+              linewidth=scale_dict['spectrum_width'])
+
+    # Shade the pixel error spectrum if available:
+    if err_plot is not None:
+        label = r'$\sigma_{pixel}/\overline{F(cont)}$'
+        err_norm = err_plot[idcs_win] * norm_flux
+        axis.fill_between(x / z_corr, -err_norm * z_corr, err_norm * z_corr, label=label, facecolor='salmon', alpha=0.3)
+        axis.legend(loc='center right')
+
+    # Residual y axis limit from std at line location
+    resd_limit = np.std(residual[idcs_bands[2] - idcs_bands[0]:idcs_bands[3] - idcs_bands[0]]) * 5
+
+    try:
+        axis.set_ylim(-resd_limit, resd_limit)
+    except ValueError:
+        _logger.warning(f'Nan or inf entries in axis limit for {line_label} residual')
+
+    # Residual plot labeling
+    axis.set_ylabel(label_residual)
+
+    return
+
+
 def spec_mask_plotter(axis, idcs_mask, x, y, z_corr, log=None, line_list=None, color_dict=theme.colors):
 
     # Spectrum mask
@@ -1423,7 +1597,7 @@ def matplotlib_spectrum_display(wave_plot, flux_plot, err_plot, z_corr, idcs_mas
                                 lines_frame, cont_arr, cont_std, redshift, norm_flux, pred_arr, conf_arr, number_feature_dict,
                                 label=None, bands=None, line_list=None, log_scale=False, show_profiles=True, show_cont=False,
                                 show_err=False, show_masks=True, show_comps=False, show_legend=True, in_fig=_NO_FIG,
-                                in_ax=None, ax_cfg=None):
+                                in_ax=None, ax_cfg=None, lsf=None):
 
     # Infer figure structure
     if in_ax is not None:
@@ -1455,11 +1629,22 @@ def matplotlib_spectrum_display(wave_plot, flux_plot, err_plot, z_corr, idcs_mas
             show_legend = True
 
     # Plot the fittings
-    if show_profiles and lines_frame.size > 0:
+    if show_profiles and lines_frame is not None:
         mplcursor_list = []
-        for line_label in unique_line_arr(lines_frame):
-            line = Line.from_transition(line_label, data_frame=lines_frame)
-            mplcursor_list += spec_profile_plotter(ax, line, z_corr, redshift, norm_flux)
+
+        # Opacity profiles from the ionic absorptions
+        if assign_frame_kind(lines_frame) == 'opacity':
+            if lsf is None:
+                _logger.info('The spectrum does not have an LSF: the opacity profiles do not include the instrumental broadening')
+            for line_label in opacity_line_arr(lines_frame):
+                mplcursor_list += opacity_profile_plotter(ax, line_label, lines_frame, wave_plot, z_corr, redshift,
+                                                          norm_flux, units_wave, lsf)
+
+        # Flux profiles
+        else:
+            for line_label in unique_line_arr(lines_frame):
+                line = Line.from_transition(line_label, data_frame=lines_frame)
+                mplcursor_list += spec_profile_plotter(ax, line, z_corr, redshift, norm_flux)
 
         # Pop-ups
         mplcursor_parser(mplcursor_list, lines_frame, norm_flux, units_wave, units_flux)
@@ -1534,12 +1719,15 @@ def matplotlib_resolution_display(wave_plot, z_corr, res_power, in_fig=_NO_FIG, 
 
 def matplotlib_grid_display(wave_plot, flux_plot, z_corr, line_list, lines_frame, redshift, norm_flux, units_wave,
                             units_flux, n_rows, n_cols, y_scale='auto', show_profiles=True, show_adjacent=False,
-                            in_fig=_NO_FIG):
+                            in_fig=_NO_FIG, lsf=None):
 
     # Figure structure
     fig = plt.figure() if (in_fig is None) or (in_fig is _NO_FIG) else in_fig
     grid_spec = fig.add_gridspec(nrows=n_rows, ncols=n_cols)
     ax_list = [None] * line_list.size
+
+    # Type of measurements
+    opacity_check = assign_frame_kind(lines_frame) == 'opacity'
 
     # Container for mpl_cursors
     mplcursor_list = []
@@ -1548,11 +1736,20 @@ def matplotlib_grid_display(wave_plot, flux_plot, z_corr, line_list, lines_frame
     for i, line_label in enumerate(line_list):
         ax = ax_list[i] = fig.add_subplot(grid_spec[i])
 
+        # Ionic absorptions: bands at the line redshift and normalized continuum at 1
+        if opacity_check:
+            line_i, title = None, opacity_latex_label(lines_frame, line_label)
+            idcs_m = opacity_band_indexing(lines_frame, line_label, wave_plot, redshift)
+            m_cont, n_cont = 0, 1 / norm_flux
+
         # Check components
-        line_i = Line.from_transition(line_label, data_frame=lines_frame)
+        else:
+            line_i = Line.from_transition(line_label, data_frame=lines_frame)
+            title = line_i.latex_label
+            idcs_m = np.searchsorted(wave_plot, np.array(line_i.mask) * (1 + redshift))
+            m_cont, n_cont = norm_flux * line_i.measurements.m_cont, norm_flux * line_i.measurements.n_cont
 
         # Establish the limits for the line spectrum plot
-        idcs_m = np.searchsorted(wave_plot, np.array(line_i.mask) * (1 + redshift))
         idx_blue = idcs_m[0] - 5 if idcs_m[0] > 5 else idcs_m[0]
         idx_red = idcs_m[-1] + 5 if idcs_m[-1] + 5 < wave_plot.size else idcs_m[-1]
 
@@ -1561,22 +1758,26 @@ def matplotlib_grid_display(wave_plot, flux_plot, z_corr, line_list, lines_frame
                 where='mid', color=theme.colors['fg'], linewidth=theme.plt['spectrum_width'])
 
         # Continuum bands
-        line_band_plotter(ax, wave_plot, flux_plot, z_corr, idcs_m, line_i.label, theme.colors,
-                          show_adjacent=show_adjacent, m_cont=norm_flux * line_i.measurements.m_cont,
-                          n_cont=norm_flux * line_i.measurements.n_cont)
+        line_band_plotter(ax, wave_plot, flux_plot, z_corr, idcs_m, line_label, theme.colors,
+                          show_adjacent=show_adjacent, m_cont=m_cont, n_cont=n_cont)
 
         # Plot the profiles and link to the mplcursors pop-ups
-        if show_profiles and (line_i.measurements is not None):
+        if show_profiles and opacity_check:
+            mplcursor_list += opacity_profile_plotter(ax, line_label, lines_frame, wave_plot, z_corr, redshift,
+                                                      norm_flux, units_wave, lsf)
+
+        elif show_profiles and (line_i.measurements is not None):
             mplcursor_list += spec_profile_plotter(ax, line_i, z_corr, redshift, norm_flux)
 
         # Set the scale
-        line_band_scaler(ax, flux_plot[idx_blue:idx_red] * z_corr, y_scale)
+        line_band_scaler(ax, flux_plot[idx_blue:idx_red] * z_corr,
+                         'linear' if (opacity_check and y_scale == 'auto') else y_scale)
 
         # Formatting the figure
         ax.yaxis.set_major_locator(plt.NullLocator())
         ax.xaxis.set_major_locator(plt.NullLocator())
 
-        ax.update({'title': line_i.latex_label})
+        ax.update({'title': title})
         ax.yaxis.set_ticklabels([])
         ax.axes.yaxis.set_visible(False)
 
@@ -1589,7 +1790,11 @@ def matplotlib_grid_display(wave_plot, flux_plot, z_corr, line_list, lines_frame
 def matplotlib_bands_display(wave_plot, flux_plot, err_plot, z_corr, idcs_mask, idcs_bands, line, lines_frame,
                              cont_arr, redshift, norm_flux, units_wave, units_flux, y_scale='auto', show_profile=True,
                              show_err=False, show_bands=True, show_cont=False, in_fig=_NO_FIG, in_ax=None,
-                             ax_cfg=None):
+                             ax_cfg=None, lsf=None):
+
+    # Ionic absorptions are reconstructed from the frame (the line is its label)
+    opacity_check = isinstance(line, str)
+    line_label = line if opacity_check else line.label
 
     # Infer figure structure (the residual axis is only added to the figures created here)
     if in_ax is not None:
@@ -1611,15 +1816,25 @@ def matplotlib_bands_display(wave_plot, flux_plot, err_plot, z_corr, idcs_mask, 
     # Plot the spectrum
     ax.step(x_win/z_corr, y_win * z_corr, where='mid', color=theme.colors['fg'], linewidth=theme.plt['spectrum_width'])
 
-    # Line bands, using the fitted continuum as the lower limit if the line has been measured
-    m_cont, n_cont = line.measurements.m_cont, line.measurements.n_cont
-    if m_cont is not None:
-        m_cont, n_cont = m_cont/norm_flux, n_cont/norm_flux
-    line_band_plotter(ax, wave_plot, flux_plot, z_corr, idcs_bands, line.label, color_dict=theme.colors,
+    # Line bands, using the fitted continuum as the lower limit if the line has been measured (1 for the absorptions)
+    if opacity_check:
+        m_cont, n_cont = 0, 1 / norm_flux
+    else:
+        m_cont, n_cont = line.measurements.m_cont, line.measurements.n_cont
+        if m_cont is not None:
+            m_cont, n_cont = m_cont/norm_flux, n_cont/norm_flux
+    line_band_plotter(ax, wave_plot, flux_plot, z_corr, idcs_bands, line_label, color_dict=theme.colors,
                       show_adjacent=show_bands, m_cont=m_cont, n_cont=n_cont)
 
-    # Central point
-    if show_profile:
+    # Central point (the observed center of each transition for the absorptions)
+    if show_profile and opacity_check:
+        group_arr = opacity_group_labels(lines_frame, line_label)
+        peak_wave = (lines_frame.loc[group_arr, 'wavelength'].to_numpy(dtype=float) *
+                     (1 + lines_frame.loc[group_arr, 'z_line'].to_numpy(dtype=float)))
+        ax.scatter(peak_wave/z_corr, np.full(peak_wave.size, z_corr/norm_flux), marker='+',
+                   facecolor=theme.colors['fg'], linewidth=float(theme.plt['spectrum_width'])/2)
+
+    elif show_profile:
         ax.scatter(line.measurements.peak_wave/z_corr, line.measurements.cont*z_corr/norm_flux, marker='+',
                    facecolor=theme.colors['fg'], linewidth=float(theme.plt['spectrum_width'])/2)
 
@@ -1632,7 +1847,18 @@ def matplotlib_bands_display(wave_plot, flux_plot, err_plot, z_corr, idcs_mask, 
                         step='mid', alpha=1, color=theme.colors['line_band'], ec=None)
 
     # Add the fitting results
-    if show_profile:
+    if show_profile and opacity_check:
+
+        # Plot profile in the line window
+        mplcursor_list = opacity_profile_plotter(ax, line_label, lines_frame, wave_plot, z_corr, redshift, norm_flux,
+                                                 units_wave, lsf, full_window=True)
+
+        # Residual flux component
+        if (len(ax_list) > 1) and (len(mplcursor_list) > 0):
+            opacity_residual_plotter(ax_list[1], line_label, lines_frame, wave_plot, flux_plot, err_plot, idcs_bands,
+                                     z_corr, norm_flux, units_wave, lsf)
+
+    elif show_profile:
 
         # Plot profile
         mplcursor_list = spec_profile_plotter(ax, line, z_corr, redshift, norm_flux)
@@ -1642,17 +1868,21 @@ def matplotlib_bands_display(wave_plot, flux_plot, err_plot, z_corr, idcs_mask, 
             line_residual_plotter(ax_list[1], line, x_win, y_win, None if err_plot is None else err_plot[idcs_win],
                                   z_corr, redshift, norm_flux)
 
+    if show_profile:
+
         # Pop-ups
         mplcursor_parser(mplcursor_list, lines_frame, norm_flux, units_wave, units_flux)
 
     # Plot the masked pixels
-    spec_mask_plotter(ax, idcs_mask[idcs_win], x_win, y_win, z_corr, lines_frame, line.param_arr('label'))
+    group_arr = opacity_group_labels(lines_frame, line_label) if opacity_check else line.param_arr('label')
+    spec_mask_plotter(ax, idcs_mask[idcs_win], x_win, y_win, z_corr, lines_frame, group_arr)
 
     # Display the legend
     if show_profile:
         ax.legend()
 
-    # Set the scale
+    # Set the scale (linear for the absorptions by default)
+    y_scale = 'linear' if (opacity_check and y_scale == 'auto') else y_scale
     line_band_scaler(ax, y=y_win * z_corr, y_scale=y_scale)
 
     # Fitted continuum
@@ -1900,7 +2130,7 @@ class SpectrumPlotter(PlotAccessor):
                                                             log_scale=log_scale, show_profiles=show_profiles, show_cont=show_cont,
                                                             show_err=show_err, show_masks=show_masks, show_comps=show_components,
                                                             show_legend=legend_check,
-                                                            in_fig=in_fig, in_ax=in_ax, ax_cfg=ax_labels)
+                                                            in_fig=in_fig, in_ax=in_ax, ax_cfg=ax_labels, lsf=self._obj.lsf)
 
             # Display | save | pass figure
             self.save_close_fig_swicth(fname, 'tight', self.fig, maximize, in_fig=in_fig, in_ax=in_ax)
@@ -1960,8 +2190,8 @@ class SpectrumPlotter(PlotAccessor):
 
         return
 
-    def grid(self, fname=None, y_scale='auto', n_cols=6, n_rows=None, col_row_scale=(2, 1.5), show_profiles=True,
-             show_adjacent=False, in_fig=_NO_FIG, fig_cfg=None, maximize=False):
+    def grid(self, fname=None, rest_frame=None, y_scale='auto', n_cols=6, n_rows=None, col_row_scale=(2, 1.5),
+             show_profiles=True, show_adjacent=False, in_fig=_NO_FIG, fig_cfg=None, maximize=False):
 
         """
         Plot measured line cutouts and profile from the spectrum frame in a grid of subplots.
@@ -1974,6 +2204,9 @@ class SpectrumPlotter(PlotAccessor):
         ----------
         fname : str or pathlib.Path, optional
             File path to save the figure. If not provided, the figure is shown in a new window.
+        rest_frame : bool, optional
+            If ``True``, plot the panels in rest-frame wavelengths. By default (``None``) the flux measurements
+            are plotted in the rest frame and the ionic absorptions (opacity) in the observed frame.
         y_scale : {"auto", "linear", "log"}, optional
             Y-axis scaling per panel. ``"auto"`` chooses a sensible scale; otherwise
             use Matplotlib’s ``"linear"``, ``"log"`` or ``symlog``. Default is ``"auto"``.
@@ -2003,7 +2236,11 @@ class SpectrumPlotter(PlotAccessor):
         Notes
         -----
         - Lines are selected from the current spectrum lines log (``Spectrum.frame``).
-        - The panels are plotted in rest-frame wavelength and titled with the line label.
+        - The panels are titled with the line label. Flux panels are plotted in the rest frame and opacity panels in the
+          observed frame, unless ``rest_frame`` is specified.
+        - For ionic absorptions measurements (``Spectrum.frame.attrs["kind"] == "opacity"``) the profiles are
+          reconstructed from the frame ``z_line``, ``b`` and ``logN`` values (and ``fcov`` if available) and
+          convolved with the spectrum ``lsf`` if available. The ``"auto"`` scale is linear for these panels.
 
         Examples
         --------
@@ -2021,15 +2258,16 @@ class SpectrumPlotter(PlotAccessor):
         """
 
         # Check lines have been measured
-        if self._obj.frame.index.size == 0:
-            _logger.info('The bands log does not contain lines')
+        if self._obj.frame is None or self._obj.frame.size == 0:
+            _logger.info('The spectrum does not contain line measurements')
             return
 
         # Clear previous figure
         self.reset_figure()
 
         # Get the line list and compute the number of rows
-        line_list = unique_line_arr(self._obj.frame)
+        opacity_check = assign_frame_kind(self._obj.frame) == 'opacity'
+        line_list = opacity_line_arr(self._obj.frame) if opacity_check else unique_line_arr(self._obj.frame)
 
         # Compute the rows and columns number
         if line_list.size > n_cols:
@@ -2037,8 +2275,9 @@ class SpectrumPlotter(PlotAccessor):
         else:
             n_cols, n_rows = line_list.size, 1
 
-        # Unpack plot axis data (always in the rest frame)
-        wave_plot, flux_plot, err_plot, z_corr, idcs_mask = frame_mask_switch(self._obj, rest_frame=True)
+        # Unpack plot axis data (flux grids keep their rest frame default)
+        rest_frame = (not opacity_check) if rest_frame is None else rest_frame
+        wave_plot, flux_plot, err_plot, z_corr, idcs_mask = frame_mask_switch(self._obj, rest_frame)
 
         # User configuration overwrites default configuration
         size_conf = {'figure.figsize': (n_cols * col_row_scale[0], n_rows * col_row_scale[1])}
@@ -2051,7 +2290,7 @@ class SpectrumPlotter(PlotAccessor):
                                                         self._obj.redshift, self._obj.norm_flux, self._obj.units_wave,
                                                         self._obj.units_flux, n_rows, n_cols, y_scale=y_scale,
                                                         show_profiles=show_profiles, show_adjacent=show_adjacent,
-                                                        in_fig=in_fig)
+                                                        in_fig=in_fig, lsf=self._obj.lsf)
 
             # Display | save | pass figure
             self.save_close_fig_swicth(fname, 'tight', self.fig, maximize, in_fig=in_fig)
@@ -2122,6 +2361,11 @@ class SpectrumPlotter(PlotAccessor):
           a residuals axis aligned in wavelength with the main panel.
         - Masked pixels are indicated within the line window; wavelength and flux
           units follow the current spectrum settings.
+        - For ionic absorptions measurements (``Spectrum.frame.attrs["kind"] == "opacity"``) the panel includes
+          all the transitions in the line group. The profile is reconstructed from the frame ``z_line``, ``b`` and
+          ``logN`` values (and ``fcov`` if available) in the line window and convolved with the spectrum ``lsf`` if available. The continuum is
+          fixed at 1, missing continua bands are replaced by 10 pixels at each side of the line band and the
+          ``"auto"`` scale is linear.
 
         Examples
         --------
@@ -2139,8 +2383,10 @@ class SpectrumPlotter(PlotAccessor):
 
         """
 
-        # Check which line should be plotted
-        line = parse_bands_arguments(label, bands, self._obj.frame)
+        # Check which line should be plotted (the ionic absorptions are recovered from the frame by their label)
+        line = opacity_label_parser(label, bands, self._obj.frame)
+        opacity_check = line is not None
+        line = line if opacity_check else parse_bands_arguments(label, bands, self._obj.frame)
 
         if line is None:
             _logger.info(f'The line "{label}" was not found in the spectrum log for plotting.')
@@ -2149,12 +2395,15 @@ class SpectrumPlotter(PlotAccessor):
         # Clear previous figure
         self.reset_figure()
 
-        # Check if the line has measuring data
-        show_profile = show_profile and (line.measurements.intg_flux is not None)
-
         # Unpack plot axis data
         wave_plot, flux_plot, err_plot, z_corr, idcs_mask = frame_mask_switch(self._obj, rest_frame)
-        idcs_bands = line.index_bands(self._obj.wave, self._obj.redshift, just_band_edges=True)
+
+        # Check if the line has measuring data and get its bands
+        if opacity_check:
+            idcs_bands = opacity_band_indexing(self._obj.frame, line, wave_plot, self._obj.redshift)
+        else:
+            show_profile = show_profile and (line.measurements.intg_flux is not None)
+            idcs_bands = line.index_bands(self._obj.wave, self._obj.redshift, just_band_edges=True)
 
         # Get the figure style
         plt_cfg = theme.fig_defaults(fig_cfg, fig_type='bands')
@@ -2168,7 +2417,8 @@ class SpectrumPlotter(PlotAccessor):
                                                          self._obj.norm_flux, self._obj.units_wave, self._obj.units_flux,
                                                          y_scale=y_scale, show_profile=show_profile, show_err=show_err,
                                                          show_bands=show_bands, show_cont=show_cont,
-                                                         in_fig=in_fig, in_ax=in_ax, ax_cfg=ax_cfg)
+                                                         in_fig=in_fig, in_ax=in_ax, ax_cfg=ax_cfg,
+                                                         lsf=self._obj.lsf)
 
             # Display | save | pass figure
             self.save_close_fig_swicth(fname, 'tight', self.fig, maximize, in_fig=in_fig, in_ax=in_ax)
@@ -2443,7 +2693,7 @@ class SpectrumFigures:
 
 
             # Plot the fittings
-            if show_profiles and self._spec.frame.size > 0:
+            if show_profiles and self._spec.frame is not None:
                 mplcursor_list = []
                 for line_label in unique_line_arr(self._spec.frame):
                     line = Line.from_transition(line_label, data_frame=self._spec.frame)
@@ -3489,5 +3739,3 @@ class SampleFigures(Plotter):
             _logger.info(f'There is no data on the sample panel for the input observation selection')
 
         return
-
-

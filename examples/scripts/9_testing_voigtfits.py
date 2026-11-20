@@ -147,8 +147,9 @@ if __name__ == '__main__':
     print(bands[[c for c in ['wavelength', 'w3', 'w4', 'origin', 'z_line'] if c in bands]].to_string())
 
     # Fit the ionic absorptions
-    spec.fit.ionic_absorptions(bands, cfg, default_cfg_prefix='default', obj_cfg_prefix='obj')
+    spec.fit.ionic_opacity(bands, cfg, default_cfg_prefix='default', obj_cfg_prefix='obj')
     spec.fit.ionic_report()
+    spec.save_frame()
 
     # Compare with the true values
     print(f'\n{"component":16s} {"v true":>7s} {"v fit":>14s} {"b true":>7s} {"b fit":>13s} {"logN true":>9s} {"logN fit":>15s}')

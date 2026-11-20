@@ -10,13 +10,14 @@ from matplotlib.widgets import RadioButtons, SpanSelector, Slider
 from matplotlib.ticker import NullLocator
 from astropy.io import fits
 
-from lime.io import load_frame, save_frame, LiMe_Error, check_file_dataframe, hdu_to_pandas
+from lime.io import load_frame, save_frame, LiMe_Error, hdu_to_pandas
+
 from lime.plotting.plots import Plotter, frame_mask_switch, save_close_fig_swicth, mplcursor_parser,\
                     determine_cube_images, load_spatial_mask, check_image_size, \
                     image_plot, spatial_mask_plot, _masks_plot, theme, line_band_plotter, spec_mask_plotter, \
                     line_band_scaler, spec_profile_plotter, spec_lines_plotter
 
-from lime.tools import pd_get, unique_line_arr
+from lime.tools import pd_get, unique_line_arr, check_file_dataframe
 from lime.transitions import label_decomposition, Line, check_continua_bands
 
 _logger = logging.getLogger('LiMe')
@@ -30,7 +31,7 @@ def check_line_selection(spec, input_log, obj_bands, selected_by_default=True, *
     ref_bands = spec.retrieve.lines_frame(**ref_params)
 
     # Check if there is a physical bands file
-    file_bands = check_file_dataframe(input_log, verbose=False)
+    file_bands = check_file_dataframe(input_log)
 
     # Physical file has preference over ref bands and by default those are active
     if file_bands is not None:
@@ -1489,7 +1490,7 @@ class CubeInspection:
                 linewidth=theme.plt['spectrum_width'])
 
         # Plot the fittings
-        if show_profiles and spec.frame.size > 0:
+        if show_profiles and spec.frame is not None:
             mplcursor_list = []
             for line_label in unique_line_arr(spec.frame):
                 line = Line.from_transition(line_label, data_frame=spec.frame)

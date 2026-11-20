@@ -8,15 +8,18 @@ from astropy.io import fits
 from collections import UserDict
 
 from lime.fitting.lines import profiles_computation, linear_continuum_computation
+from lime.fitting.ionic import opacity_profiles_computation
 from lime.tools import extract_fluxes, normalize_fluxes, ProgressBar, check_units, extract_wcs_header, \
-     parse_unit_convertion, is_luminosity_unit, flux_to_luminosity, au, cropping_spectrum, check_lsf
+     parse_unit_convertion, is_luminosity_unit, flux_to_luminosity, au, cropping_spectrum, check_lsf_type
 
 from lime.inference.detection import FeatureDetection
-from lime.plotting.plots import SpectrumFigures, SampleFigures, CubeFigures, SpectrumPlotter
+from lime.plotting.plots import SpectrumFigures, SampleFigures, CubeFigures, SpectrumPlotter, \
+     opacity_band_indexing, opacity_group_labels
 from lime.plotting.plots_interactive import SpectrumCheck, CubeCheck, SampleCheck
 from lime.plotting.bokeh_plots import BokehFigures
-from lime.io import _LOG_EXPORT_RECARR, save_frame, LiMe_Error, check_file_dataframe, check_file_array_mask, load_frame, lime_cfg
 
+from lime.io import save_frame, LiMe_Error, check_file_array_mask, load_frame, lime_cfg, assign_frame_kind
+from lime.tools import check_file_dataframe
 from lime.transitions import Line
 from lime.archives.read_fits import OpenFits
 from lime.workflow import SpecTreatment, CubeTreatment, SpecRetriever
@@ -486,7 +489,7 @@ class Spectrum:
         spec.err_flux = None if cube.err_flux is None else cube.err_flux[:, idx_j, idx_i]
         spec.norm_flux = cube.norm_flux
         spec.redshift = cube.redshift
-        spec.frame = pd.DataFrame(np.empty(0, dtype=_LOG_EXPORT_RECARR))
+        # spec.frame = pd.DataFrame(np.empty(0, dtype=_LOG_EXPORT_RECARR))
         spec.res_power = cube.res_power
         spec.units_wave = cube.units_wave
         spec.units_flux = cube.units_flux
@@ -680,13 +683,13 @@ class Spectrum:
                                                                                          self.redshift, self.norm_flux)
 
         # Generate empty dataframe to store measurement use cwd as default storing folder # TODO we are not using this
-        self.frame = pd.DataFrame(np.empty(0, dtype=_LOG_EXPORT_RECARR))
+        # self.frame = pd.DataFrame(np.empty(0, dtype=_LOG_EXPORT_RECARR))
 
         # Set the instrumental sigma correction
         self.res_power = res_power
 
         # Set the instrument line spread function
-        self.lsf = check_lsf(lsf, lsf_nsub)
+        self.lsf = check_lsf_type(lsf, lsf_nsub)
 
         # Review the final data
         check_spectra_arrays(self)
@@ -793,7 +796,7 @@ class Spectrum:
 
         return
 
-    def save_frame(self, fname, page='FRAME', param_list='all', header=None, column_dtypes=None,
+    def save_frame(self, fname, page='LINEFRAME', param_list='all', header=None, column_dtypes=None,
                    safe_version=True, skip_failed=False):
 
         """
@@ -863,7 +866,7 @@ class Spectrum:
 
         return
 
-    def load_frame(self, fname, page='LINESFRAME'):
+    def load_frame(self, fname, page='LINEFRAME'):
 
         """
         Load a lines frame into the spectrum.
@@ -978,7 +981,8 @@ class Spectrum:
             When ``True`` and a ``line_label`` is supplied, each kinematic component
             of the profile is written as a separate column (labelled by component
             name). When ``False`` (default) all components are summed into a single
-            column labelled with ``line_label``.
+            column labelled with ``line_label``. For ionic absorptions measurements
+            each column is the profile of a transition in the line group.
         **kwargs
             Additional keyword arguments forwarded to :func:`numpy.savetxt`. Common
             overrides include ``delimiter``, ``header``, and ``footer``. Defaults
@@ -1003,6 +1007,13 @@ class Spectrum:
           ``self.norm_flux``).
         * Profile columns include the linear continuum contribution so that summing
           them reconstructs the full fitted model over the band.
+        * For ionic absorptions measurements (``frame.attrs["kind"] == "opacity"``) the band limits are placed
+          with the line ``z_line`` (missing continua bands are replaced by 10 pixels at each side of the line band)
+          and the profiles are the normalized flux (continuum = 1) reconstructed from the frame ``z_line``, ``b``
+          and ``logN`` values (and the covering fraction ``fcov`` if available) and convolved with the spectrum
+          ``lsf`` if available. The ``line_label`` column
+          includes all the transitions in the band (and the H I damping wings), while the individual transitions
+          from ``split_components`` do not multiply into it if the profiles are convolved.
         * The footer written by default uses a ``key:value`` format; do not supply a
           custom ``footer`` kwarg unless you intend to replace this metadata block.
 
@@ -1033,12 +1044,19 @@ class Spectrum:
         idcs = (0, None)
 
         # If a line is provided get indexes for the bands limits
-        line_measured = False
+        line_measured, opacity_check = False, False
         if line_label is not None:
             if frame is not None:
                 if line_label in frame.index:
-                    bands_limits = frame.loc[line_label, 'w1':'w6']
-                    idcs_bands = np.searchsorted(self.wave.data, bands_limits * (1 + self.redshift))
+
+                    # Ionic absorptions bands from the line group redshift
+                    opacity_check = assign_frame_kind(frame) == 'opacity'
+                    if opacity_check:
+                        group_arr = opacity_group_labels(frame, line_label)
+                        idcs_bands = opacity_band_indexing(frame, group_arr[0], self.wave.data, self.redshift)
+                    else:
+                        bands_limits = frame.loc[line_label, 'w1':'w6']
+                        idcs_bands = np.searchsorted(self.wave.data, bands_limits * (1 + self.redshift))
                     idcs = (idcs_bands[0], idcs_bands[5])
                     line_measured = True
                 else:
@@ -1046,8 +1064,27 @@ class Spectrum:
             else:
                 _logger.warning(f'No lines measured on object')
 
+        # Compute the opacity profiles (normalized flux with the continuum at 1)
+        if line_measured and opacity_check:
+            comp_labels, comps_arr, total_arr = opacity_profiles_computation(frame, self.wave.data, idcs[0], idcs[1],
+                                                                             self.units_wave, self.lsf)
+
+            # Determine which component you want to extract:
+            if split_components is False:
+                gaussian_arr = total_arr.reshape(-1, 1)
+                line_hdrs = [line_label]
+            else:
+                gaussian_arr = np.full((total_arr.size, group_arr.size), np.nan)
+                for i, comp_label in enumerate(group_arr):
+                    if comp_label in comp_labels:
+                        gaussian_arr[:, i] = comps_arr[comp_labels.index(comp_label)]
+                line_hdrs = list(group_arr)
+
+            # Add the line list to the headers
+            headers = np.append(headers, line_hdrs)
+
         # Compute the bands
-        if line_measured:
+        elif line_measured:
 
             # Declare line object and the components and its components from the frame
             line = Line.from_transition(line_label, data_frame=frame)
@@ -1131,65 +1168,6 @@ class Spectrum:
 
         return output
 
-    # def update_redshift(self, redshift):
-    #
-    #     """
-    #     Update the spectrum's redshift and recompute its rest-frame wavelength.
-    #
-    #     The normalization is preserved, and masked pixels remain unchanged.
-    #
-    #     Parameters
-    #     ----------
-    #     redshift : float
-    #         New redshift value to assign to the spectrum. The value should represent
-    #         the observed-to-rest-frame wavelength scaling factor
-    #         (:math:`1 + z = \\lambda_\\mathrm{obs} / \\lambda_\\mathrm{rest}`).
-    #
-    #     Returns
-    #     -------
-    #     None
-    #         The method updates the spectrum in place, modifying the attributes:
-    #         ``redshift``, ``wave_rest``.
-    #
-    #     Notes
-    #     -----
-    #     - Internally, this method reuses the existing data arrays stored in
-    #       ``self.wave``, ``self.flux``, and ``self.err_flux``.
-    #     - The pixel mask (``flux.mask``) is preserved and applied consistently
-    #       to the updated arrays.
-    #     - The update is performed through :func:`lime.spec_normalization_masking`,
-    #       which handles normalization, masking, and wavelength conversion.
-    #     - The normalization factor is fixed to unity (``norm_flux=1``) for this
-    #       operation.
-    #
-    #     Examples
-    #     --------
-    #     Update a spectrum to a new redshift:
-    #
-    #     >>> spec.update_redshift(0.0145)
-    #     >>> spec.wave_rest[:5]
-    #     array([4932.1, 4932.9, 4933.8, 4934.6, 4935.5])
-    #
-    #     The observed-frame wavelength array (``wave``) remains unchanged,
-    #     while the rest-frame array (``wave_rest``) is updated accordingly.
-    #     """
-    #
-    #     # Check if it is a masked array
-    #     input_wave = self.wave.data
-    #     input_flux = self.flux.data
-    #     input_err = self.err_flux.data
-    #     pixel_mask = self.flux.mask
-    #
-    #     # Normalization and masking
-    #     self.redshift = redshift
-    #     self.wave, self.wave_rest, self.flux, self.err_flux = spec_normalization_masking(input_wave, input_flux,
-    #                                                                                      input_err, pixel_mask,
-    #                                                                                      self.redshift, 1)
-    #
-    #     return
-
-
-
     def doppler_corr(self, redshift=0, scale_flux=True, return_spectrum=True, **kwargs):
 
         """
@@ -1254,12 +1232,22 @@ class Spectrum:
                            units_flux=self.units_flux, pixel_mask=pixel_mask, id_label=self.label,
                            lsf=self.lsf)
 
-        # Return a new object
+        # Build the shifted spectrum
+        new_spec = Spectrum(**spec_kwargs)
+
+        # Line measurements (None if nothing was measured yet)
+        old_frame = self.frame
+        if old_frame is not None and not old_frame.empty:
+            # TODO convert the measurements to the new redshift/flux scaling:
+            # new_spec.frame = convert_frame(old_frame, z_factor, scale_flux, ...)
+            pass
+
+        # Return the new object
         if return_spectrum:
-            return Spectrum(**spec_kwargs)
+            return new_spec
 
         # Update the current object
-        Spectrum.__init__(self, **spec_kwargs)
+        self._update_inplace(new_spec)
 
         return
 
@@ -1302,15 +1290,39 @@ class Spectrum:
         (0, 10)
         """
         if self.frame is not None:
-
             if line_data:
                 self.frame = self.frame[0:0]
-
             if cont_data:
                 self.cont = None
                 self.cont_std = None
 
         return
+
+    def _update_inplace(self, new_spec, data_attrs = ('label', 'wave', 'wave_rest', 'flux', 'err_flux', 'redshift', 'norm_flux', 'res_power',
+                                                      'units_wave', 'units_flux', 'lsf', 'frame'),
+                                        cached_attrs=('plot',)):
+
+        """Take the data of ``new_spec`` and reset everything derived from the previous data."""
+
+        # Copy the data and metadata
+        for name in data_attrs:
+            setattr(self, name, getattr(new_spec, name))
+
+        # Reset cached properties
+        for name in cached_attrs:
+            self.__dict__.pop(name, None)
+
+        # Helpers with internal state
+        self.fit = SpecTreatment(self)
+        self.infer = FeatureDetection(self)
+        self.check = SpectrumCheck(self)
+        self.bokeh = BokehFigures(self)
+
+        # Drop what was computed from the old data
+        self.cont, self.cont_std = None, None
+
+        return
+
 
     def __repr__(self):
 
@@ -2241,7 +2253,7 @@ class Sample(UserDict, OpenFits):
 
             # Page and spec index
             file_spec = None if file_list is None else file_list[i]
-            page_name = page_list[i] if page_list is not None else 'LINESFRAME'
+            page_name = page_list[i] if page_list is not None else 'LINEFRAME'
 
             # Load the log and check the levels
             if log_list is not None:
@@ -2405,38 +2417,38 @@ class Sample(UserDict, OpenFits):
 
     def load_frame(self, dataframe, ext='LINESFRAME', sample_levels=['id', 'line']):
 
-        # Load the log file if it is a log file
-        log_df = check_file_dataframe(dataframe, ext=ext, sample_levels=sample_levels)
-
-        # Security checks:
-        if log_df.index.size > 0:
-
-            if self.units_wave is not None:
-                line_list = log_df.index.values
-
-                # Get the first line in the log
-                line_0 = Line.from_transition(line_list[0], data_frame=log_df, norm_flux=self.norm_flux)
-
-                # Confirm the lines in the log match the one of the spectrum
-                # TODO we need something more advance for the line_0 units
-                # if line_0.units_wave != self.units_wave:
-                    # _logger.warning(f'Different units in the spectrum dispersion ({self.units_wave}) axis and the '
-                    #                 f' lines log in {line_0.units_wave}')
-
-                # Confirm all the log lines have the same units
-                same_units_check = np.flatnonzero(np.core.defchararray.find(line_list.astype(str), line_0.units_wave) != -1).size == line_list.size
-                if not same_units_check:
-                    _logger.warning(f'The log has lines with different units')
-
-        else:
-            _logger.info(f'Log file with 0 entries ({dataframe})')
+        # # Load the log file if it is a log file
+        # log_df = check_file_dataframe(dataframe, ext=ext, sample_levels=sample_levels, units_wave=self.units_wave)
+        #
+        # # Security checks:
+        # if log_df.index.size > 0:
+        #
+        #     if self.units_wave is not None:
+        #         line_list = log_df.index.values
+        #
+        #         # Get the first line in the log
+        #         line_0 = Line.from_transition(line_list[0], data_frame=log_df, norm_flux=self.norm_flux)
+        #
+        #         # Confirm the lines in the log match the one of the spectrum
+        #         # TODO we need something more advance for the line_0 units
+        #         # if line_0.units_wave != self.units_wave:
+        #             # _logger.warning(f'Different units in the spectrum dispersion ({self.units_wave}) axis and the '
+        #             #                 f' lines log in {line_0.units_wave}')
+        #
+        #         # Confirm all the log lines have the same units
+        #         same_units_check = np.flatnonzero(np.core.defchararray.find(line_list.astype(str), line_0.units_wave) != -1).size == line_list.size
+        #         if not same_units_check:
+        #             _logger.warning(f'The log has lines with different units')
+        #
+        # else:
+        #     _logger.info(f'Log file with 0 entries ({dataframe})')
 
         # Assign the log
-        self.frame = log_df
+        self.frame = check_file_dataframe(dataframe, ext=ext, sample_levels=sample_levels, units_wave=self.units_wave)
 
         return
 
-    def save_frame(self, fname, ext='LINESFRAME', param_list='all', fits_header=None):
+    def save_frame(self, fname, ext='LINEFRAME', param_list='all', fits_header=None):
 
         # Save the file
         save_frame(fname, self.frame, ext, param_list, fits_header)
@@ -2476,6 +2488,3 @@ class Sample(UserDict, OpenFits):
             check = True
 
         return check
-
-
-

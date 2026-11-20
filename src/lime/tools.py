@@ -16,7 +16,8 @@ from astropy.units.core import CompositeUnit, IrreducibleUnit, Unit
 
 from astropy.io import fits
 
-from lime.io import LiMe_Error, load_frame, log_to_HDU, check_file_dataframe
+from lime.io import LiMe_Error, load_frame, log_to_HDU, _FRAME_DTYPES, assign_frame_kind, _KIND_COLUMNS, _kind_span
+
 
 _logger = logging.getLogger('LiMe')
 
@@ -74,6 +75,15 @@ def unique_line_arr(frame, return_index = False):
         return idcs_selection[idcs_selection].index
 
 
+def opacity_line_arr(frame):
+
+    # One entry per line in an opacity frame: the single lines and the first transition of each group
+    group_arr = frame['group_label'].to_numpy()
+    idcs_group = ~frame['group_label'].duplicated().to_numpy()
+
+    return frame.index[(group_arr == 'none') | idcs_group].to_numpy()
+
+
 def mult_err_propagation(nominal_array, err_array, result):
 
     err_result = result * np.sqrt(np.sum(np.power(err_array/nominal_array, 2)))
@@ -91,13 +101,21 @@ def int_to_roman(num):
     return roman_num
 
 
-def pd_get(df, row, column, default=None, transform=None, nan_to_none=False):
+def pd_get(df, row, column, default=None, transform=None, nan_to_none=False, multi_row=False):
 
-    # Fast get from dataframe
-    try:
-        cell = df.at[row, column]
-    except KeyError:
-        cell = default
+    # Single row
+    if multi_row is False:
+        try:
+            cell = df.at[row, column]
+        except KeyError:
+            cell = default
+
+    # Multiple rows
+    else:
+        try:
+            cell = df.loc[row, column].to_numpy()
+        except KeyError:
+            cell = default
 
     # Transform the value from the dataframe to the default if requested
     if transform is not None:
@@ -1108,6 +1126,65 @@ def extract_wcs_header(wcs, drop_axis=None):
 
 
 
+def empty_frame(kind='flux'):
+    frame = pd.DataFrame(np.empty(0, dtype=_FRAME_DTYPES[kind]))
+    frame.attrs['kind'] = kind
+    return frame
+
+
+def check_file_dataframe(df_variable, ext='LINEFRAME', sample_levels=['id', 'line'], copy_input=True, review_df=True, units_wave=None):
+
+    if isinstance(df_variable, pd.DataFrame):
+        if copy_input:
+            df_out = df_variable.copy()
+        else:
+            df_out = df_variable
+
+    elif isinstance(df_variable, (str, Path)):
+        input_path = Path(df_variable)
+        if input_path.is_file():
+            df_out = load_frame(df_variable, page=ext, levels=sample_levels)
+        else:
+            _logger.warning(f'Lines bands file not found at {df_variable}')
+            df_out = None
+    else:
+        df_out = df_variable
+
+    if review_df and isinstance(df_out, pd.DataFrame):
+
+        # Infer the type if missing
+        kind = assign_frame_kind(df_out)
+
+        if df_out.index.size == 0:
+            _logger.info('Lines frame with 0 entries')
+
+        else:
+            # Check the units
+            if units_wave is not None:
+                from lime.transitions import Line
+                labels = df_out.index.get_level_values('line') if 'line' in df_out.index.names else df_out.index
+                line_0 = Line.from_transition(labels[0], data_frame=df_out)
+                if line_0.units_wave != units_wave:
+                    _logger.critical(f'Different dispersion units in the spectrum dispersion ({units_wave}) '
+                                     f'and lines frame {line_0.units_wave}')
+
+            # Review the type
+            match kind:
+
+                case 'flux' | 'opacity' | 'bands':
+                    if _kind_span(df_out, kind) is None:
+                        first, last = _KIND_COLUMNS[kind]
+                        _logger.critical(f'Input lines frame is labeled as a "{kind}" type but it does not have '
+                                         f'the expected "{first}" to "{last}" columns')
+
+                case None:
+                    pass                    # unrecognized columns, left unlabeled
+
+                case other:
+                    _logger.warning(f'Unrecognized lines frame kind "{other}"')
+
+    return df_out
+
 
 def is_luminosity_unit(units):
     units = au.Unit(units)
@@ -1228,7 +1305,23 @@ def cropping_spectrum(crop_waves, crop_flux, input_wave, input_flux, input_err, 
 
 
 
-def check_lsf(lsf, lsf_nsub=None):
+_C_KMS = 299792.458
+_GAUSS_LSF_KEYS = ('R', 'fwhm', 'sigma')
+
+
+def check_lsf_type(lsf, lsf_nsub=None, wave=None):
+
+    """
+    Convert the user LSF input into a lime LSF object:
+
+    - ``None``: no LSF.
+    - ``LSF`` object: used as it is (a new ``lsf_nsub`` overwrites the one stored).
+    - ``str`` or ``Path``: HST/COS style table file.
+    - ``float`` or ``int``: Gaussian LSF with this resolving power R = c/FWHM.
+    - ``dict``: Gaussian LSF with one of the keys ``"R"``, ``"fwhm"`` (km/s) or ``"sigma"`` (km/s).
+
+    The Gaussian LSF is tabulated on the input ``wave`` array (the spectrum wavelengths in Angstroms).
+    """
 
     # No LSF
     if lsf is None:
@@ -1242,8 +1335,20 @@ def check_lsf(lsf, lsf_nsub=None):
     if isinstance(lsf, (str, Path)):
         return LSF.from_file(lsf, 1 if lsf_nsub is None else lsf_nsub)
 
-    raise LiMe_Error(f'The input LSF must be the address of an HST/COS style table or a lime LSF object '
-                     f'(input type: {type(lsf)})')
+    # Gaussian LSF: resolving power or {"R"|"fwhm"|"sigma"}
+    if isinstance(lsf, (int, float, dict)) and not isinstance(lsf, bool):
+        if wave is None:
+            raise LiMe_Error('A Gaussian LSF requires the spectrum wavelength array')
+
+        gauss_kwargs = lsf if isinstance(lsf, dict) else {'R': lsf}
+        if (len(gauss_kwargs) != 1) or (next(iter(gauss_kwargs)) not in _GAUSS_LSF_KEYS):
+            raise LiMe_Error(f'The Gaussian LSF dictionary must have one of the keys: {", ".join(_GAUSS_LSF_KEYS)} '
+                             f'(input: {gauss_kwargs})')
+
+        return LSF.from_resolution(wave, nsub=1 if lsf_nsub is None else lsf_nsub, **gauss_kwargs)
+
+    raise LiMe_Error(f'The input LSF must be the address of an HST/COS style table, a lime LSF object, a resolving '
+                     f'power or a dictionary with "R", "fwhm" or "sigma" (input type: {type(lsf)})')
 
 
 
@@ -1325,6 +1430,64 @@ class LSF:
         table = np.loadtxt(fname)
 
         return cls(table[0], table[1:], nsub, fname)
+
+    @classmethod
+    def from_resolution(cls, wave_arr, R=None, fwhm=None, sigma=None, nsub=1, n_sigma=5, n_table=25):
+
+        """
+        Gaussian LSF with a constant velocity width tabulated on the pixels of the input wavelength array.
+
+        The kernel at each table wavelength is a Gaussian whose width in pixels is computed from the local pixel
+        velocity width (VoigtFit float ``res`` kernel) and sampled with ``nsub`` samples per pixel.
+
+        Parameters
+        ----------
+        wave_arr : numpy.ndarray
+            Spectrum wavelength array in Angstroms.
+        R : float, optional
+            Resolving power R = c/FWHM.
+        fwhm : float, optional
+            Kernel FWHM in km/s.
+        sigma : float, optional
+            Kernel standard deviation in km/s.
+        nsub : int, optional
+            Number of kernel samples per spectrum pixel. Default is 1.
+        n_sigma : float, optional
+            Half-width of the kernel in units of its standard deviation. Default is 5 (VoigtFit).
+        n_table : int, optional
+            Number of table wavelengths across the spectrum. Default is 25.
+
+        Examples
+        --------
+        >>> lsf = LSF.from_resolution(spec.wave.data, R=20000)
+        >>> lsf = LSF.from_resolution(spec.wave.data, sigma=105 / 2.355, nsub=3)
+        """
+
+        # Check the width input
+        if sum(item is not None for item in (R, fwhm, sigma)) != 1:
+            raise LiMe_Error('Please provide one (and only one) of the Gaussian LSF widths: "R", "fwhm" or "sigma"')
+
+        if sigma is None:
+            fwhm = _C_KMS / R if fwhm is None else fwhm
+            sigma = fwhm / 2.35482
+
+        # Table wavelengths from the spectrum pixels
+        wave_arr = np.asarray(wave_arr, dtype=float)
+        width_arr = np.gradient(wave_arr)
+        idcs = np.unique(np.linspace(0, wave_arr.size - 1, n_table).astype(int))
+
+        # Kernel sigma in kernel samples (nsub per pixel) from the local pixel velocity width
+        sigma_arr = sigma / (_C_KMS * width_arr[idcs] / wave_arr[idcs]) * nsub
+        if sigma_arr.min() < 0.5:
+            _logger.warning(f'The Gaussian LSF (sigma = {sigma:0.2f} km/s) is narrower than the spectrum sampling '
+                            f'({sigma_arr.min():0.2f} kernel samples). Please increase the "nsub" sampling')
+
+        # Odd number of samples covering n_sigma of the widest kernel
+        half = int(np.ceil(n_sigma * sigma_arr.max()))
+        x = np.arange(-half, half + 1)
+        kernel = np.exp(-0.5 * np.square(x[:, None] / sigma_arr[None, :]))
+
+        return cls(wave_arr[idcs], kernel, nsub)
 
     def __call__(self, wave_arr):
 

@@ -111,7 +111,7 @@ def parse_bands_arguments(label, bands, log, norm_flux=None):
         line = Line.from_transition(label, data_frame=bands)
 
     # Line has been measured before
-    elif label is not None and (log.index.size > 0):
+    elif label is not None and (log is not None):
         line = Line.from_transition(label, data_frame=log, norm_flux=norm_flux)
 
     elif label is not None and label in lineDB.frame.index:

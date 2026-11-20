@@ -164,4 +164,6 @@ LiMe small update - 2.5.0 - XX/XX/XXXX
     - The cropping function has been moved from observations to tools.
     - Updated .plot methodology to use @cached_property
     - Improved warning message for missing parent line kinematics export
-    - Added fit ionic abundances for the fitting of voigt opacity profiles in UV observations
+    - Added fit ionic opacity model for the analisys of the UV absorption observations. Please check the documentation.
+    - The lines measurements functions which store/save data in a multi-page system now uniformily use 'LINEFRAME' as the default name.
+    - Implemented a line fitting model based on the opacity profiles for UV

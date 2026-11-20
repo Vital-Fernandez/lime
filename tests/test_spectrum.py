@@ -154,6 +154,7 @@ spec2.fit.frame(bands_file_address, cfg, obj_cfg_prefix='38-35', cont_source='ad
 # spec2.plot.spectrum(rest_frame=True)
 
 
+
 class TestSpectrumClass:
 
     def test_read_spectrum(self):
@@ -387,7 +388,7 @@ class TestSpectrumClass:
 
         for page in ['FRAME', 'FRAME2', 'FRAME']:
             spec.save_frame(outputs_folder / file_xlsx, page=page)
-            log_test = lime.load_frame(file_xlsx)
+            log_test = lime.load_frame(file_xlsx, page=page)
 
             measurement_tolerance_test(spec, log_orig, log_test)
 

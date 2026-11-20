@@ -301,6 +301,7 @@ AREA_FUNCTIONS = {'g': gaussian_area, 'l': lorentz_area, 'v': voigt_area,
 FWHM_FUNCTIONS =  {'g': g_FWHM, 'l': l_FWHM, 'v': v_FWHM, 'pv': v_FWHM, 'pp': pp_FWHM, 'p': p_FWHM, 'e': e_FWHM}
 
 
+
 def show_profile_parameters(profile_params=PROFILE_PARAMS, profile_abbrev=PROFILE_ABBREV):
 
     """
@@ -956,6 +957,17 @@ class ProfileModelCompiler:
             if user_conf.get(f'{comp}_center_err') is not None:
                 data.center_err[idx_line] = user_conf.get(f'{comp}_center_err', np.nan)
                 data.sigma_err[idx_line] = user_conf.get(f'{comp}_sigma_err', np.nan)
+
+        # Amplitude error from a line amplitude imported from an external line
+        amp_err = data.amp_err[idx_line]
+        if (amp_err == 0) or np.isnan(amp_err):
+            if user_conf.get(f'{comp}_amp_err') is not None:
+                data.amp_err[idx_line] = user_conf.get(f'{comp}_amp_err', np.nan)
+
+                # Re-propagate the profile flux uncertainty (flux ∝ amp * sigma for "g" and "l" profiles)
+                data.profile_flux_err[idx_line] = mult_err_propagation(np.array([data.amp[idx_line], data.sigma[idx_line]]),
+                                                                       np.array([data.amp_err[idx_line], data.sigma_err[idx_line]]),
+                                                                       data.profile_flux[idx_line])
 
         return
 

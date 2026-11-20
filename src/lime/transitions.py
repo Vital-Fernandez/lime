@@ -6,9 +6,9 @@ from pandas import DataFrame
 from numpy.core.fromnumeric import argmin
 from collections import Counter
 
-from lime.io import (_LOG_COLUMNS, check_file_dataframe, LiMe_Error, _RANGE_ATTRIBUTES_FIT, _ATTRIBUTES_FIT, load_frame,
+from lime.io import (_LOG_COLUMNS, LiMe_Error, _RANGE_ATTRIBUTES_FIT, _ATTRIBUTES_FIT, load_frame,
                      _LIME_FOLDER, lime_cfg)
-from lime.tools import pd_get, au, unit_conversion
+from lime.tools import pd_get, au, unit_conversion, check_file_dataframe
 from lime import rsrc_manager
 from dataclasses import dataclass
 
@@ -178,7 +178,7 @@ def recover_transition(particle, input_trans=None):
         element = ELEMENTS_DICT.get(particle.symbol)
         if (element is not None) and (particle.ionization is not None):
 
-            if particle.label in ('H1', 'He1', 'He2'):
+            if particle.label in ('H1', 'He1', 'He2') or particle.label.endswith('*'):
                 transition = 'rec'
             else:
                 transition = 'col'
@@ -204,6 +204,7 @@ def particle_notation(particle, transition):
             # Get ionization numeral
             particle = particle if not isinstance(particle, str) else Particle.from_label(particle)
             ionization_roman = int_to_roman(particle.ionization)
+            ionization_roman += '*' if particle.label.endswith('*') else ''   # new line
             part_label = f'{particle.symbol}{ionization_roman}'
 
             # Collisional excited
@@ -596,16 +597,16 @@ def label_decomposition(lines_list, bands=None, fit_conf=None, params_list=('par
     return output
 
 
-def get_wavelength_units_label(label):
-    if label[1][-1] == 'A':
-        return float(label[:-1]), 'Angstrom'
-    else:
-        au_unit = au.Unit(line_items[1])
-        line_params['units_wave'] = au_unit.bases[
-            0].to_string()  # TODO this fails if the transition does not have units: "H1_4861"
-        line_params['wavelength'] = au_unit.scale
-
-    return
+# def get_wavelength_units_label(label):
+#     if label[1][-1] == 'A':
+#         return float(label[:-1]), 'Angstrom'
+#     else:
+#         au_unit = au.Unit(line_items[1])
+#         line_params['units_wave'] = au_unit.bases[
+#             0].to_string()  # TODO this fails if the transition does not have units: "H1_4861"
+#         line_params['wavelength'] = au_unit.scale
+#
+#     return
 
 def label_profiling(profile_comp, default_type='emi'):
 
@@ -1294,7 +1295,7 @@ class Particle:
         'He'
         """
 
-        symbol, ionization = recover_ionization(label)
+        symbol, ionization = recover_ionization(label.rstrip('*')) # TODO need a uniform management for fine-structure
 
         return cls(label, symbol, ionization)
 
@@ -1840,15 +1841,16 @@ class Line:
 
         # Recover measurements from table
         list_comps = [self.label] if self.group != 'b' else self.param_arr('label')
+        empty_row = None
 
         for j in _RANGE_ATTRIBUTES_FIT:
             param = _ATTRIBUTES_FIT[j]
 
             # Get component parameter
-            param_value = data_frame.loc[list_comps, param].to_numpy()
+            param_value = pd_get(data_frame, list_comps, param, multi_row=True)
 
             # Convert empty arrays to None
-            if np.issubdtype(param_value.dtype, np.floating) and np.isnan(param_value).all():
+            if param_value is not None and np.issubdtype(param_value.dtype, np.floating) and np.isnan(param_value).all():
                 param_value = None
 
             # Get component parameter
@@ -1897,6 +1899,21 @@ class Line:
             notation = f'{self.particle.classic_notation}{"a" if self.trans == '*' else ""}' # TODO this is the voigtfit
 
         return notation
+
+
+def check_compound_line_exclusion(line, lines_df):
+
+    # Confirm the dataframe includes the group of lines
+    group_label = pd_get(lines_df, line, 'group_label', transform='none', nan_to_none=True)
+
+    # Confirm if the line is in the group of lines
+    if group_label is not None:
+        comp_list = group_label.split('+')
+        measure_check = False if line in comp_list else True
+    else:
+        measure_check = True
+
+    return measure_check
 
 
 def parse_container_data(label, fit_cfg, data_frame, parent_group_label, def_shape, def_profile, def_origin, verbose,
@@ -2144,7 +2161,7 @@ def review_input_params(line_params, def_shape, def_profile, def_origin):
     # Units:
     if line_params.get('units_wave') is None:
         line_items = line_params['label'].split('_')
-        line_params['units_wave'] = au.Unit('AA') if line_items[1][-1] else au.Unit(line_items[1]).bases[0]
+        line_params['units_wave'] = au.Unit('AA') if line_items[1][-1] == 'A' else au.Unit(line_items[1]).bases[0]
 
     # Kinematic component
     if line_params.get('kinem') is None:

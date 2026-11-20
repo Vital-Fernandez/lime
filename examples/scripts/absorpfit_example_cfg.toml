@@ -1,0 +1,55 @@
+# LiMe configuration for the AbsorpFit example (J0934+5514, CLASSY HST/COS)
+#
+# Equivalent of the AbsorpFit set-up in Example.ipynb. What LiMe cannot reproduce is listed at the end.
+#
+# The sections follow the LiMe convention "[<prefix>_line_fitting]": "default" is always loaded and "tied" is merged
+# on top when the script runs with obj_cfg_prefix="tied" (update_default=True, nested "orig" entries are deep-merged).
+
+[default_line_fitting]
+
+# Starting values for each ion (AbsorpFit Ion class: b = 20 km/s, logN = 14, or 18 for H I)
+voigt_default_params.b.HI = 20.0
+voigt_default_params.b.SiII = 20.0
+voigt_default_params.b.NI = 20.0
+voigt_default_params.logN.HI = 18.0
+voigt_default_params.logN.SiII = 14.0
+voigt_default_params.logN.NI = 14.0
+
+# Milky Way foreground (origin "MW", z = 0): Doppler parameter fixed to 30 km/s (AbsorpFit: bMW, vary = False)
+orig.MW.b = 30.0
+orig.MW.var_b = false
+orig.MW.k-0.HI.logN = 19.0
+orig.MW.k-0.SiII.logN = 14.0
+
+# AbsorpFit: vMWSiII = vMWHI -> the MW Si II redshift follows the MW H I one (only z: the MW b is fixed)
+orig.MW.k-0.z = "H1_1216A_o-MW"
+
+# --------------------------------------------------------------------------------------------------------------------
+# Blended groups: components fitted together in one shared window (the "proper" way to put a host line and its
+# Milky Way counterpart -- or close multiplet members -- in a single fitting region, instead of patching the bands
+# table by hand). Each "<label>_b" key lists its components with LiMe's "Particle_WavelengthUnits[_o-origin]"
+# notation; "grouped_lines" tells retrieve.lines_frame() which of these keys to actually apply.
+H1_1216A_b = "H1_1216A+H1_1216A_o-MW"
+Si2_1190A_b = "Si2_1190A+Si2_1193A+Si2_1190A_o-MW+Si2_1193A_o-MW"
+N1_1200A_b = "N1_1200A+N1_1200.2A+N1_1201A"
+
+grouped_lines = ["H1_1216A_b", "Si2_1190A_b", "N1_1200A_b"]
+
+
+[tied_line_fitting]
+
+# AbsorpFit: vHI = vSiII and vNI = vSiII -> the H I and N I redshifts follow the host Si II component and each ion
+# keeps its own b (use "orig.none.k-0.kinem" to tie z and b)
+orig.none.k-0.z = "Si2_1190A"
+
+
+# --------------------------------------------------------------------------------------------------------------------
+# AbsorpFit options without a LiMe equivalent:
+#  - Covering fractions (fcov*, fcovNI = fcovSiII): the LiMe model has no partial covering. Use FIX_FCOV = True in the
+#    script to run AbsorpFit with fcov = 1 for a like-for-like comparison.
+#  - Parameter bounds (v in [-500, 200], b in [0, 300] (Si II [1, 150]), logN in [11, 18] (Si II and N I <= 16),
+#    MW v in [-40, 20]): LiMe only imposes b > 0 (VoigtFit convention).
+#  - AbsorpFit's own fitting windows are fixed, asymmetric pixel masks (e.g. [1214, 1240] A for H I 1216, mostly red
+#    of the line to cover the damping wing). LiMe's band_vsigma/map_band_vsigma build a SYMMETRIC velocity window
+#    instead, so it will not reproduce that asymmetry; check the printed w3/w4 bounds and widen map_band_vsigma for
+#    "H1_1216A" in the script if the red wing looks clipped.
