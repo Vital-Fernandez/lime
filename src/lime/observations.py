@@ -779,8 +779,7 @@ class Spectrum:
             raise ValueError('The spectrum is already in luminosity units.')
 
         # Extract the new values
-        wave_units_out, flux_units_out, output_wave, output_flux, output_err, pixel_mask = parse_unit_convertion(
-            self, wave_units_out, flux_units_out)
+        wave_units_out, flux_units_out, output_wave, output_flux, output_err, pixel_mask = parse_unit_convertion(self, wave_units_out, flux_units_out)
 
         # Flux -> luminosity if a distance is provided
         if distance is not None:

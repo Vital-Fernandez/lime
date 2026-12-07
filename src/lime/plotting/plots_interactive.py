@@ -641,11 +641,6 @@ class MaskSelection:
                 idcs = (lambda_arr > wave_plot[0]) & (lambda_arr < wave_plot[-1])
                 label_arr, lambda_arr = label_arr[idcs], lambda_arr[idcs]
                 orig_arr, z_arr = orig_arr[idcs], z_arr[idcs]
-
-                # Plot the components
-                # spec_lines_plotter(self.ax, np.array(line_list)[idcs], lambda_arr, wave_plot, flux_plot, self.z_corr,
-                #                                      orig_arr, theme.colors.copy())
-
                 spec_lines_plotter(self.ax, np.array(line_list)[idcs], wave_plot, flux_plot, self._spec.redshift,
                                    self.z_corr, theme.colors.copy())
 

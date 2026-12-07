@@ -519,7 +519,6 @@ class OpacityFitting:
         # Containers for the band uncertainty
         missing_data = []
         err_sum, err_count = np.zeros(self._wave.size), np.zeros(self._wave.size)
-        limit_blue, limit_red = spec.wave.data[0], spec.wave.data[-1]
 
         for line in line_list:
 
@@ -533,9 +532,13 @@ class OpacityFitting:
 
             # Check if the line is within the w3, w4 limits
             w3_obs, w4_obs = line.mask[2] * (1 + z_band), line.mask[3] * (1 + z_band)
-            if (w3_obs < limit_blue) or (w4_obs > limit_red):
-                _logger.warning(f'Line {line} bands are outside spectrum wavelength range: w3 < w_min ({w3_obs:0.2f} < '
-                                f'{limit_blue:0.2f}) or w4 > w_max ({w4_obs:0.2f} > {limit_red:0.2f}). '
+            if (w3_obs < spec.wave.data[0]) or (w4_obs > spec.wave.data[-1]):
+                edges = []
+                if w3_obs < spec.wave.data[0]:
+                    edges.append(f'\n \tblue edge w3 = {w3_obs:0.2f} < spectrum w_min = {spec.wave.data[0]:0.2f}')
+                if w4_obs > spec.wave.data[-1]:
+                    edges.append(f'\n \tred edge w4 = {w4_obs:0.2f} > spectrum w_max = {spec.wave.data[-1]:0.2f}')
+                _logger.warning(f'Line {line} bands are outside the spectrum wavelength range: {" and ".join(edges)}. '
                                 f'It won\'t be measured')
                 continue
 
@@ -831,43 +834,25 @@ class OpacityFitting:
             for idx_band in region.bands:
                 band_region[idx_band] = idx_region
 
-        # Assign the regions to the observed transitions
-        for core, trans in self.transitions.items():
-            for comp_key, comp in self.components.items():
+        # Only the transitions and components (ion, origin, kinem) declared in the input bands
+        for (core, comp_key), (line, idx_band) in self._declared.items():
 
-                if comp_key[0] != trans['ion']:
-                    continue
+            trans = self.transitions[core]
+            band_line = self._bands[idx_band]['line']
 
-                # Line from the input bands or rebuilt from its label
-                declared_entry = self._declared.get((core, comp_key))
-                if declared_entry is not None:
-                    line, idx_band = declared_entry
-                    label, band_line = line.label, self._bands[idx_band]['line']
-                else:
-                    idx_band = None
-                    label = (f'{core}{f"_k-{comp_key[2]}" if comp_key[2] > 0 else ""}'
-                             f'{f"_o-{comp_key[1]}" if comp_key[1] != "none" else ""}')
-                    line = Line.from_transition(label, fit_cfg, bands, def_shape='abs', def_profile='v', verbose=False)
-                    band_line = None
+            # Regions: the declared band, those including the line center and all for H1 (damping wings)
+            lambda_obs = trans['lambda_0'] * (1 + z_start[comp_key])
+            term_regions = []
+            for idx_region, region in enumerate(self.regions):
+                if ((trans['ion'] in _WING_PARTICLES) or (region.sub_wave[0] <= lambda_obs <= region.sub_wave[-1])
+                        or (band_region[idx_band] == idx_region)):
+                    term_regions.append(idx_region)
 
-                # Regions: the declared band, those including the line center and all for H1 (damping wings)
-                lambda_obs = trans['lambda_0'] * (1 + z_start[comp_key])
-                term_regions = []
-                for idx_region, region in enumerate(self.regions):
-                    if ((trans['ion'] in _WING_PARTICLES) or (region.sub_wave[0] <= lambda_obs <= region.sub_wave[-1])
-                            or (band_region.get(idx_band) == idx_region)):
-                        term_regions.append(idx_region)
-
-                # Bands for implied transitions from the first region with the line
-                if (band_line is None) and (len(term_regions) > 0):
-                    band_line = self._bands[self.regions[term_regions[0]].bands[0]]['line']
-
-                # Store the transition component
-                idx_term = len(self.terms)
-                self.terms.append(IonTerm(label, core, comp_key, line, band_line, declared_entry is not None,
-                                          term_regions))
-                for idx_region in term_regions:
-                    self.regions[idx_region].terms.append(idx_term)
+            # Store the transition component
+            idx_term = len(self.terms)
+            self.terms.append(IonTerm(line.label, core, comp_key, line, band_line, True, term_regions))
+            for idx_region in term_regions:
+                self.regions[idx_region].terms.append(idx_term)
 
         return
 

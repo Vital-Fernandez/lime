@@ -578,21 +578,36 @@ class SpecRetriever:
             else:
                 delta_lambda_inst = 0
 
-            # Use unique or specific velocity sigma for the bands
+            # Use unique or specific velocity sigma for the bands: one (blue, red) row per line
             map_band_vsigma = map_band_vsigma if map_band_vsigma else (in_cfg or {}).get('map_band_vsigma')
+            vsigma_arr = np.full((lambda_obs.size, 2), band_vsigma, dtype=float)
 
-            if map_band_vsigma is not None:
-                band_vsigma = np.full(lambda_obs.size, band_vsigma)
-                for idx in bands.index.get_indexer(map_band_vsigma.keys()):
-                    if idx > -1:
-                        band_vsigma[idx] = map_band_vsigma[bands.index[idx]]
+            for label, value in (map_band_vsigma or {}).items():
+                vsigma_arr[bands.index == label] = np.asarray(value, dtype=float)
 
             # Convert to spectral width
-            delta_lambda = velocity_to_wavelength_band(n_sigma, band_vsigma, lambda_obs, delta_lambda_inst)
+            delta_blue = velocity_to_wavelength_band(n_sigma, vsigma_arr[:, 0], lambda_obs, delta_lambda_inst)
+            delta_red = velocity_to_wavelength_band(n_sigma, vsigma_arr[:, 1], lambda_obs, delta_lambda_inst)
 
             # Add new values to database in the rest frame
-            bands['w3'] = (lambda_obs - delta_lambda) / z_corr
-            bands['w4'] = (lambda_obs + delta_lambda) / z_corr
+            bands['w3'] = (lambda_obs - delta_blue) / z_corr
+            bands['w4'] = (lambda_obs + delta_red) / z_corr
+
+            # # Use unique or specific velocity sigma for the bands
+            # map_band_vsigma = map_band_vsigma if map_band_vsigma else (in_cfg or {}).get('map_band_vsigma')
+            #
+            # if map_band_vsigma is not None:
+            #     band_vsigma = np.full(lambda_obs.size, band_vsigma)
+            #     for idx in bands.index.get_indexer(map_band_vsigma.keys()):
+            #         if idx > -1:
+            #             band_vsigma[idx] = map_band_vsigma[bands.index[idx]]
+            #
+            # # Convert to spectral width
+            # delta_lambda = velocity_to_wavelength_band(n_sigma, band_vsigma, lambda_obs, delta_lambda_inst)
+            #
+            # # Add new values to database in the rest frame
+            # bands['w3'] = (lambda_obs - delta_lambda) / z_corr
+            # bands['w4'] = (lambda_obs + delta_lambda) / z_corr
 
         # Remove from the output bands those which have all their pixels masked
         if exclude_bands_masked:

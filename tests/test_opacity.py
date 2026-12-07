@@ -39,11 +39,7 @@ def ionic_fit(lsf_treatment=None, lsf_nsub=None):
 
     spec = lime.Spectrum.from_file(spec_address, instrument='text')
     bands_df = lime.load_frame(bands_address)
-    spec.fit.ionic_opacity(bands_df, fit_cfg=ionic_cfg['LiMeAbs']['fit_cfg'],
-                           lsf_treatment=lsf_treatment, lsf_nsub=lsf_nsub)
-    # spec.plot.spectrum()
-    print(f'RESULT')
-    print(list(spec.fit.ionic.components))
+    spec.fit.ionic_opacity(bands_df, fit_cfg=ionic_cfg['LiMeAbs']['fit_cfg'], lsf_treatment=lsf_treatment, lsf_nsub=lsf_nsub)
 
     return spec
 
