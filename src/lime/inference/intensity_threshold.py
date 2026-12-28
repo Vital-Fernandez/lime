@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 
 from scipy import signal
-from lime.io import check_file_dataframe, LiMe_Error
+from lime.io import LiMe_Error
+from lime.tools import check_file_dataframe
 from lime.transitions import label_decomposition
 from lime.plotting.plots import spec_peak_calculation
 

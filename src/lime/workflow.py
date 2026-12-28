@@ -7,19 +7,19 @@ from time import time
 from pathlib import Path
 from astropy.io import fits
 from lmfit.models import PolynomialModel
-from inspect import signature
 from scipy import stats
+from uncertainties import ufloat
 
-from matplotlib import pyplot as plt
 
 import lime
 from lime.rsrc_manager import lineDB
-from lime.tools import ProgressBar, join_fits_files, extract_wcs_header, pd_get, res_power_approx, au
-from lime.fitting.lines import LineFitting, signal_to_noise_rola, sigma_corrections, k_gFWHM, velocity_to_wavelength_band, profiles_computation, linear_continuum_computation
-from lime.transitions import Line, lines_frame, _REDSHIFT_DICT, multi_origin_lines_frame
+from lime.io import check_file_array_mask, log_to_HDU, results_to_log, load_frame, LiMe_Error, check_fit_conf, lime_cfg
+from lime.tools import ProgressBar, join_fits_files, extract_wcs_header, pd_get, res_power_approx, au, check_file_dataframe, empty_frame
+from lime.transitions import Line, multi_origin_lines_frame, check_compound_line_exclusion
 from lime.retrieve.line_bands import determine_line_groups, groupify_lines_df
-from lime.io import check_file_dataframe, check_file_array_mask, log_to_HDU, results_to_log, load_frame, LiMe_Error, check_fit_conf, lime_cfg
 from lime.fitting.redshift import RedshiftFitting
+from lime.fitting.ionic import SpecOpacity
+from lime.fitting.lines import LineFitting, signal_to_noise_rola, sigma_corrections, k_gFWHM, velocity_to_wavelength_band, profiles_computation, linear_continuum_computation
 from lime.plotting.plots import spec_continuum_calculation
 
 try:
@@ -100,44 +100,136 @@ def review_bands(spec, line, min_line_pixels=3, min_cont_pixels=2, user_cont_sou
     return idcsEmis, idcsCont
 
 
-def import_line_kinematics(line, z_cor, log, fit_conf):
+_AMP_EXPORT_PROFILES = ('g', 'l')
 
-    # Check if imported kinematics come from blended component
-    for idx_child, child_label in enumerate(line.list_comps):
 
-        # Check for kinem order
-        parent_label = fit_conf.get(f'{child_label}_kinem')
-        if (parent_label is not None) and line.group == 'b':
+def _parent_from_expression(expr, candidates):
+
+    # Longest candidate label found in the expression (labels may share prefixes: "O3_5007A" vs "O3_5007A_k-1")
+    matches = [label for label in candidates if label in expr]
+
+    return max(matches, key=len) if matches else None
+
+
+def _review_amp_export(child_label, parent_label, child_profile, parent_profile):
+
+    for label, profile in ((child_label, child_profile), (parent_label, parent_profile)):
+        if (profile is not None) and (profile not in _AMP_EXPORT_PROFILES):
+            raise LiMe_Error(f'The amplitude export "{child_label}_flux" is only available for Gaussian ("g") and '
+                             f'Lorentzian ("l") profiles, but {label} has a "{profile}" profile.')
+
+    if (parent_profile is not None) and (child_profile != parent_profile):
+        _logger.warning(f'The amplitude of {child_label} ("{child_profile}" profile) is tied to {parent_label} '
+                        f'("{parent_profile}" profile). The flux ratio will not match the amplitude ratio.')
+
+    return
+
+
+def import_line_properties(line, z_cor, log, fit_conf, norm_flux=None):
+
+    """
+    Convert the "child_kinem = parent" and "child_flux = expression(parent)" entries of the fitting configuration into
+    lmfit parameter entries for the child components of the input line:
+
+    - Parent in the current blended group: the child parameters are tied to the parent ones via expressions.
+    - Parent measured before (in the log): the child parameters are fixed to the values computed from the log and the
+      "_err" entries are stored for the uncertainty propagation.
+    - Otherwise a warning is displayed and the child parameters are left free.
+
+    The "_flux" entry ties the line amplitudes (not the integrated fluxes): the user expression is evaluated replacing
+    the parent label by its amplitude (e.g. "O3_4959A_flux = O3_5007A/3.0" -> "O3_4959A_amp = O3_5007A_amp/3.0").
+    This export is restricted to Gaussian ("g") and Lorentzian ("l") profiles.
+    """
+
+    norm_flux = 1 if norm_flux is None else norm_flux
+    comp_labels = [comp.label for comp in line.list_comps]
+
+    for child in line.list_comps:
+
+        # ---------- Kinematics: child_kinem = parent
+        parent_label = fit_conf.get(f'{child.label}_kinem')
+        if parent_label is not None:
 
             # Tied kinematics in blended profile
-            if parent_label in line.list_comps:
-                idx_parent = line.list_comps.index(parent_label)
-                factor = f'{line.list_comps[idx_child].wavelength / line.list_comps[idx_parent].wavelength:0.8f}'
-                fit_conf[f'{child_label}_center'] = {'expr': f'{factor}*{parent_label}_center'}
-                fit_conf[f'{child_label}_sigma'] = {'expr': f'{factor}*{parent_label}_sigma'}
+            if (line.group == 'b') and (parent_label in comp_labels):
+                parent = line.list_comps[comp_labels.index(parent_label)]
+                factor = f'{child.wavelength / parent.wavelength:0.8f}'
+                fit_conf[f'{child.label}_center'] = {'expr': f'{factor}*{parent_label}_center'}
+                fit_conf[f'{child.label}_sigma'] = {'expr': f'{factor}*{parent_label}_sigma'}
 
-            # Import kinematics from previously measured
+            # Fixed kinematics from a previous measurement
             elif parent_label in log.index:
                 mu_parent = log.loc[parent_label, ['center', 'center_err']].to_numpy()
                 sigma_parent = log.loc[parent_label, ['sigma', 'sigma_err']].to_numpy()
-                wave_ratio = line.list_comps[idx_child].wavelength/log.loc[parent_label, 'wavelength']
+                wave_ratio = child.wavelength / log.loc[parent_label, 'wavelength']
 
-                center_child_arr = wave_ratio * (mu_parent / z_cor)
+                # Rest frame center (define_param applies the redshift to the user "value") and observed frame error
+                center_child_arr = wave_ratio * mu_parent
                 sigma_child_arr = wave_ratio * sigma_parent
 
                 # Store the value on the dictionary
-                fit_conf[f'{child_label}_center'] = {'value': center_child_arr[0], 'vary': False}
-                fit_conf[f'{child_label}_sigma'] = {'value': sigma_child_arr[0], 'vary': False}
+                fit_conf[f'{child.label}_center'] = {'value': center_child_arr[0] / z_cor, 'vary': False}
+                fit_conf[f'{child.label}_sigma'] = {'value': sigma_child_arr[0], 'vary': False}
 
                 # Error for the propagation
-                fit_conf[f'{child_label}_center_err'] = center_child_arr[1]
-                fit_conf[f'{child_label}_sigma_err'] = sigma_child_arr[1]
+                fit_conf[f'{child.label}_center_err'] = center_child_arr[1]
+                fit_conf[f'{child.label}_sigma_err'] = sigma_child_arr[1]
 
-            # Line has not been measured before found
+            # Parent not available
             else:
-                _logger.info(f'\n{parent_label} has not been found on the input lines frame for {child_label} kinematics export.'
-                             f'\n - Please check you are using the right line label and that the line has been measured prior '
-                             f'prior to the current fitting.')
+                _logger.warning(f'The kinematics of {child.label} could not be imported from {parent_label}: it is not '
+                                f'in the current line group and it has not been measured before. Please make sure '
+                                f'{parent_label} is measured before {child.label}.')
+
+        # ---------- Amplitude: child_flux = expression(parent)
+        amp_expr = fit_conf.get(f'{child.label}_flux')
+        if amp_expr is not None:
+
+            amp_expr = str(amp_expr)
+            candidates = [label for label in comp_labels if label != child.label] + list(log.index)
+            parent_label = _parent_from_expression(amp_expr, candidates)
+
+            # Tied amplitude in blended profile
+            if (line.group == 'b') and (parent_label in comp_labels):
+                parent = line.list_comps[comp_labels.index(parent_label)]
+                _review_amp_export(child.label, parent_label, child.profile, parent.profile)
+
+                # Limits are removed: lmfit clips the expression values to the parameter bounds
+                fit_conf[f'{child.label}_amp'] = {'expr': amp_expr.replace(parent_label, f'{parent_label}_amp'),
+                                                  'min': -np.inf, 'max': np.inf}
+
+            # Fixed amplitude from a previous measurement
+            elif parent_label is not None:
+                _review_amp_export(child.label, parent_label, child.profile,
+                                   pd_get(log, parent_label, 'profile', nan_to_none=True))
+
+                # Parent amplitude in the normalized units of the fitting
+                amp_parent = log.loc[parent_label, ['amp', 'amp_err']].to_numpy(dtype=float) / norm_flux
+
+                if np.isnan(amp_parent[0]):
+                    _logger.warning(f'The amplitude of {child.label} could not be imported: {parent_label} does not '
+                                    f'have a profile amplitude measurement. The amplitude is left free.')
+                    continue
+
+                try:
+                    amp_child = eval(amp_expr.replace(parent_label, '_parent_amp'), {'__builtins__': {}},
+                                     {'_parent_amp': ufloat(amp_parent[0], amp_parent[1])})
+                except Exception as e:
+                    raise LiMe_Error(f'Failure to evaluate the configuration entry "{child.label}_flux = {amp_expr}"'
+                                     f'\n - {e}')
+
+                # Store the value on the dictionary
+                fit_conf[f'{child.label}_amp'] = {'value': amp_child.nominal_value, 'vary': False,
+                                                  'min': -np.inf, 'max': np.inf}
+
+                # Error for the propagation
+                fit_conf[f'{child.label}_amp_err'] = amp_child.std_dev
+
+            # Parent not available
+            else:
+                _logger.warning(f'The amplitude of {child.label} could not be imported from "{amp_expr}": no line in '
+                                f'the expression is part of the current line group or has been measured before. '
+                                f'Please make sure the parent line is measured before {child.label}.')
 
     return
 
@@ -200,20 +292,20 @@ def recover_level_conf(fit_cfg, mask_key, default_key):
 
     return output_conf
 
-
-def check_compound_line_exclusion(line, lines_df):
-
-    # Confirm the dataframe includes the group of lines
-    group_label = pd_get(lines_df, line, 'group_label', transform='none', nan_to_none=True)
-
-    # Confirm if the line is in the group of lines
-    if group_label is not None:
-        comp_list = group_label.split('+')
-        measure_check = False if line in comp_list else True
-    else:
-        measure_check = True
-
-    return measure_check
+#
+# def check_compound_line_exclusion(line, lines_df):
+#
+#     # Confirm the dataframe includes the group of lines
+#     group_label = pd_get(lines_df, line, 'group_label', transform='none', nan_to_none=True)
+#
+#     # Confirm if the line is in the group of lines
+#     if group_label is not None:
+#         comp_list = group_label.split('+')
+#         measure_check = False if line in comp_list else True
+#     else:
+#         measure_check = True
+#
+#     return measure_check
 
 
 def continuum_model_fit(x_array, y_array, idcs, degree):
@@ -232,8 +324,8 @@ def continuum_model_fit(x_array, y_array, idcs, degree):
     return cont_fit
 
 
-def spectrum_resampling(disp_intvl, pixel_width, pixel_number, constant_pixel_width, wave_arr, flux_arr, err_arr,
-                        mask_arr):
+def spectrum_resampling(disp_intvl, pixel_width, pixel_number, constant_pixel_width, wave_arr, flux_arr, err_arr):
+
     # Check the input dispersion interval
     if disp_intvl is not None:
         if disp_intvl[0] < wave_arr[0]:
@@ -273,9 +365,14 @@ def spectrum_resampling(disp_intvl, pixel_width, pixel_number, constant_pixel_wi
     unique_mask = np.concatenate([[True], np.diff(bin_edges) > tolerance])
 
     if not np.all(unique_mask):
-        n_removed = np.sum(~unique_mask)
+        bad_idx = np.flatnonzero(~unique_mask)       # edge i has ~zero width after edge i-1
+        n_removed = bad_idx.size
+        n_show = min(10, n_removed)
+        bad_centers = ', '.join(f'{w:.4f}' for w in disp_intvl[bad_idx[:n_show] - 1])
         _logger.warning(f'Found {n_removed} duplicate or zero-width bin edge(s) in bin_edges, '
                         f'likely caused by gaps or cuts in wave_arr. '
+                        f'First {n_show} affected output wavelength(s) [Å]: {bad_centers}'
+                        f'{" ..." if n_removed > n_show else ""} '
                         f'These will be removed before binning (tolerance = {tolerance:.2e} Å).')
         bin_edges = bin_edges[unique_mask]
 
@@ -430,7 +527,6 @@ class SpecRetriever:
         >>> bands = spec.retrieve.lines_frame(fit_cfg="my_cfg.toml")
         """
 
-
         # Remove the mask from the wavelength array if necessary
         wave_intvl = self._spec.wave.compressed()
 
@@ -482,21 +578,36 @@ class SpecRetriever:
             else:
                 delta_lambda_inst = 0
 
-            # Use unique or specific velocity sigma for the bands
+            # Use unique or specific velocity sigma for the bands: one (blue, red) row per line
             map_band_vsigma = map_band_vsigma if map_band_vsigma else (in_cfg or {}).get('map_band_vsigma')
+            vsigma_arr = np.full((lambda_obs.size, 2), band_vsigma, dtype=float)
 
-            if map_band_vsigma is not None:
-                band_vsigma = np.full(lambda_obs.size, band_vsigma)
-                for idx in bands.index.get_indexer(map_band_vsigma.keys()):
-                    if idx > -1:
-                        band_vsigma[idx] = map_band_vsigma[bands.index[idx]]
+            for label, value in (map_band_vsigma or {}).items():
+                vsigma_arr[bands.index == label] = np.asarray(value, dtype=float)
 
             # Convert to spectral width
-            delta_lambda = velocity_to_wavelength_band(n_sigma, band_vsigma, lambda_obs, delta_lambda_inst)
+            delta_blue = velocity_to_wavelength_band(n_sigma, vsigma_arr[:, 0], lambda_obs, delta_lambda_inst)
+            delta_red = velocity_to_wavelength_band(n_sigma, vsigma_arr[:, 1], lambda_obs, delta_lambda_inst)
 
             # Add new values to database in the rest frame
-            bands['w3'] = (lambda_obs - delta_lambda) / z_corr
-            bands['w4'] = (lambda_obs + delta_lambda) / z_corr
+            bands['w3'] = (lambda_obs - delta_blue) / z_corr
+            bands['w4'] = (lambda_obs + delta_red) / z_corr
+
+            # # Use unique or specific velocity sigma for the bands
+            # map_band_vsigma = map_band_vsigma if map_band_vsigma else (in_cfg or {}).get('map_band_vsigma')
+            #
+            # if map_band_vsigma is not None:
+            #     band_vsigma = np.full(lambda_obs.size, band_vsigma)
+            #     for idx in bands.index.get_indexer(map_band_vsigma.keys()):
+            #         if idx > -1:
+            #             band_vsigma[idx] = map_band_vsigma[bands.index[idx]]
+            #
+            # # Convert to spectral width
+            # delta_lambda = velocity_to_wavelength_band(n_sigma, band_vsigma, lambda_obs, delta_lambda_inst)
+            #
+            # # Add new values to database in the rest frame
+            # bands['w3'] = (lambda_obs - delta_lambda) / z_corr
+            # bands['w4'] = (lambda_obs + delta_lambda) / z_corr
 
         # Remove from the output bands those which have all their pixels masked
         if exclude_bands_masked:
@@ -557,7 +668,7 @@ class SpecRetriever:
             err_arr = None
 
         # Use the original pixel mask if none is provided else combine (copy to avoid mutating the source mask)
-        pixel_mask = mask_arr.copy() if pixel_mask is None else (mask_arr | pixel_mask)
+        pixel_mask = mask_arr.copy() if pixel_mask is None else pixel_mask
 
         # Add the user masked regions
         if mask_intvls is not None:
@@ -648,7 +759,8 @@ class SpecRetriever:
                                      norm_flux=norm_flux,
                                      crop_waves=crop_waves,
                                      crop_flux=crop_flux,
-                                     pixel_mask=pixel_mask)
+                                     pixel_mask=pixel_mask,
+                                     lsf=self._spec.lsf)
 
         return out_spec
 
@@ -724,6 +836,8 @@ class SpecRetriever:
         - Binning uses ``scipy.stats.binned_statistic(..., statistic='mean')`` for flux.
         - If the spectrum contains masked or NaN values, ensure they are appropriately
           handled upstream; NaNs within a bin will propagate to the mean.
+        - If the spectrum has a pixel mask, the binned pixels containing at least one masked
+          native pixel are masked in the returned spectrum.
         """
 
         # Check only one approach is necessary
@@ -737,32 +851,43 @@ class SpecRetriever:
         if len(active) > 1:
             raise ValueError(f"Arguments {active} are mutually exclusive. Please only one.")
 
-        # Extract the spectrum data
-        z_corr = 1 if rest_frame is False else (1 + self._spec.redshift)
-        mask_arr = self._spec.wave.mask
-        wave_arr = self._spec.wave.data / z_corr
-        flux_arr = self._spec.flux.data * z_corr
-        err_arr = self._spec.err_flux.data * z_corr if self._spec.err_flux is not None else None
+        # Extract the spectrum data keeping the normalization for a more stable rebinning
+        wave_arr, flux_arr, err_arr, mask_arr = self._spec.retrieve.spectrum(return_arrays=True)
+        norm_flux = self._spec.norm_flux
 
-        # Perform the rebinne
+        if norm_flux is not None:
+            flux_arr = flux_arr / self._spec.norm_flux
+            err_arr = err_arr if err_arr is None else err_arr / self._spec.norm_flux
+
+        # Perform the rebinning
         disp_intvl, flux_binned, err_binned = spectrum_resampling(disp_intvl, pixel_width, pixel_number, const_pixel_width,
-                                                                  wave_arr, flux_arr, err_arr, mask_arr)
+                                                                  wave_arr, flux_arr, err_arr)
 
+        # Recalculate the mask on the new dispersion grid
         if np.any(mask_arr):
-            if mask_arr.size != disp_intvl.size:
-                _logger.warning('Recalculating input mask')
-                mask_arr = None
+            _logger.info('Recalculating input mask')
+            mid = 0.5 * (disp_intvl[1:] + disp_intvl[:-1])
+            edges = np.r_[2 * disp_intvl[0] - mid[0], mid, 2 * disp_intvl[-1] - mid[-1]]
+            idcs = np.digitize(wave_arr[mask_arr], edges) - 1
+            idcs = idcs[(idcs >= 0) & (idcs < disp_intvl.size)]
+            mask_arr = np.zeros(disp_intvl.size, dtype=bool)
+            mask_arr[idcs] = True
+        else:
+            mask_arr = None
+
+        # Recover the flux normalization
+        if norm_flux is not None:
+            flux_binned = flux_binned * norm_flux
+            err_binned = err_binned * norm_flux if err_binned is not None else None
 
         if not return_spectrum:
-            return disp_intvl, flux_binned * self._spec.norm_flux, err_binned * self._spec.norm_flux
+            return disp_intvl, flux_binned, err_binned
 
         else:
-            return lime.Spectrum(input_wave=disp_intvl,
-                                 input_flux=flux_binned * self._spec.norm_flux if self._spec.norm_flux else flux_binned,
-                                 input_err=err_binned * self._spec.norm_flux if self._spec.norm_flux else err_binned,
-                                 redshift=0 if rest_frame else self._spec.redshift , res_power=self._spec.res_power,
+            return lime.Spectrum(input_wave=disp_intvl, input_flux=flux_binned, input_err=err_binned,
+                                 redshift=0 if rest_frame else self._spec.redshift, res_power=self._spec.res_power,
                                  units_wave=self._spec.units_wave, units_flux=self._spec.units_flux,
-                                 norm_flux=self._spec.norm_flux)
+                                 norm_flux=norm_flux, pixel_mask=mask_arr, lsf=self._spec.lsf)
 
     def normalization(self, return_spectrum=False, crop_waves=None, crop_flux=None, **kwargs):
 
@@ -833,7 +958,7 @@ class SpecRetriever:
             return lime.Spectrum(self._spec.wave.data, flux_norm.data, err_norm.data, redshift=self._spec.redshift,
                                  units_wave=self._spec.units_wave, units_flux=au.dimensionless_unscaled, norm_flux=1,
                                  res_power=self._spec.res_power, pixel_mask=flux_norm.mask, crop_waves=crop_waves,
-                                 crop_flux=crop_flux)
+                                 crop_flux=crop_flux, lsf=self._spec.lsf)
 
     def upper_line_limit(self, line, bands=None, signal_to_noise=8, err_from_bands=False, continua_sigma=True):
 
@@ -875,12 +1000,13 @@ class SpecRetriever:
         return upper_flux
 
 
-class SpecTreatment(LineFitting, RedshiftFitting):
+class SpecTreatment(LineFitting, RedshiftFitting, SpecOpacity):
 
     def __init__(self, spectrum):
 
         # Instantiate the dependencies
         LineFitting.__init__(self)
+        SpecOpacity.__init__(self)
 
         # Lime spectrum object with the scientific data
         self._spec = spectrum
@@ -891,8 +1017,8 @@ class SpecTreatment(LineFitting, RedshiftFitting):
 
 
     def bands(self, label, bands=None, fit_cfg=None, min_method='least_squares', profile=None, shape=None,
-              cont_source='central', err_from_bands=None, temp=10000.0, default_cfg_prefix='default', obj_cfg_prefix=None,
-              update_default=True):
+              cont_source='central', err_from_bands=None, temp=10000.0, scale_covar=True, lmfit_covar=False,
+              default_cfg_prefix='default', obj_cfg_prefix=None, update_default=True):
 
         """
         Fit a spectral line from defined bands (see :ref:`bands documentation <line-bands-doc>`.).
@@ -1013,6 +1139,10 @@ class SpecTreatment(LineFitting, RedshiftFitting):
         idcs_selection = review_bands(self._spec, self.line, user_cont_source=cont_source, user_err_from_bands=err_from_bands)
         if idcs_selection is not None:
 
+            # Assign measurements type
+            if self._spec.frame is None:
+                self._spec.frame = empty_frame('flux')
+
             # Unpack the line selections
             idcs_line, idcs_continua = idcs_selection
 
@@ -1023,8 +1153,8 @@ class SpecTreatment(LineFitting, RedshiftFitting):
             self.integrated_properties(self.line, self._spec.wave[idcs_line], self._spec.flux[idcs_line],
                                        pixel_err_arr[idcs_line], cont_arr[idcs_line])
 
-            # Import kinematics if requested
-            import_line_kinematics(self.line, 1 + self._spec.redshift, self._spec.frame, input_conf)
+            # Import kinematics and amplitudes from other lines if requested
+            import_line_properties(self.line, 1 + self._spec.redshift, self._spec.frame, input_conf, self._spec.norm_flux)
 
             # Profile fitting measurements
             idcs_fitting = idcs_selection[0] if cont_source == 'central' else idcs_selection[0] + idcs_selection[1]
@@ -1033,7 +1163,8 @@ class SpecTreatment(LineFitting, RedshiftFitting):
                                  y_arr=self._spec.flux[idcs_fitting],
                                  err_arr=pixel_err_arr[idcs_fitting],
                                  cont_arr=cont_arr[idcs_fitting] if cont_source == 'fit' else None,
-                                 user_conf=input_conf, fit_method=min_method)
+                                 user_conf=input_conf, fit_method=min_method,
+                                 scale_covar=scale_covar, lmfit_covar=lmfit_covar)
 
             # Instrumental and thermal corrections for the lines
             sigma_corrections(self.line, idcs_line, self._spec.wave[idcs_line], self._spec.res_power, temp)
@@ -1044,14 +1175,15 @@ class SpecTreatment(LineFitting, RedshiftFitting):
                                                                    self.line.measurements.n_pixels)
 
             # Save the line parameters
-            results_to_log(self.line, self._spec.frame, self._spec.norm_flux)
+            results_to_log(self.line, self._spec.frame, self._spec.norm_flux, kind='flux')
 
         return
 
 
-    def frame(self, bands, fit_cfg=None, min_method='least_squares', profile=None, shape=None, cont_source='central',
-              err_from_bands=None, temp=10000.0, line_list=None, default_cfg_prefix='default', obj_cfg_prefix=None,
-              update_default=True, line_detection=False, plot_fit=False, progress_output='bar'):
+    def frame(self, bands, fit_cfg=None, min_method='least_squares', profile=None, shape=None,
+              cont_source='central', err_from_bands=None, temp=10000.0, line_list=None, scale_covar=True, lmfit_covar=False,
+              default_cfg_prefix='default', obj_cfg_prefix=None, update_default=True, line_detection=False,
+              plot_fit=False, progress_output='bar'):
 
         """
         Measure multiple spectral lines from a bands dataframe
@@ -1219,7 +1351,8 @@ class SpecTreatment(LineFitting, RedshiftFitting):
 
                         # Fit the lines
                         self.bands(line, bands, input_conf, min_method, profile, shape, cont_source=cont_source,
-                                   err_from_bands=err_from_bands, temp=temp, obj_cfg_prefix=None, default_cfg_prefix=None)
+                                   err_from_bands=err_from_bands, temp=temp, scale_covar=scale_covar, lmfit_covar=lmfit_covar,
+                                   obj_cfg_prefix=None, default_cfg_prefix=None)
 
                         if plot_fit:
                             self._spec.plot.bands()
@@ -1366,11 +1499,11 @@ class SpecTreatment(LineFitting, RedshiftFitting):
 
             # Compute the continuum and assign replace the value outside the bands the new continuum
             if plot_steps is True or (plot_steps == 'last' and (i == len(degree_list) - 1)):
-                    default_ax_cfg = {'title':f'Continuum fitting ({i+1}/{len(degree_list)}), polynomial degree = {degree}'}
-                    input_kwargs = kwargs.get('ax_cfg')
-                    input_kwargs = default_ax_cfg if input_kwargs is None else default_ax_cfg.update(input_kwargs)
-                    spec_continuum_calculation(self._spec, input_wave, input_flux, cont_fit, input_mask, low_lim,
-                                               high_lim, smooth_scale, exclude_intvls,  ax_cfg=input_kwargs)
+                default_ax_cfg = {'title':f'Continuum fitting ({i+1}/{len(degree_list)}), polynomial degree = {degree}'}
+                input_kwargs = kwargs.get('ax_cfg')
+                input_kwargs = default_ax_cfg if input_kwargs is None else default_ax_cfg.update(input_kwargs)
+                spec_continuum_calculation(self._spec, input_wave, input_flux, cont_fit, input_mask, low_lim,
+                                           high_lim, smooth_scale, exclude_intvls,  ax_cfg=input_kwargs)
 
         # Include the standard deviation of the spectrum for the unmasked pixels
         self._spec.cont = np.ma.masked_array(cont_fit, self._spec.flux.mask)
@@ -1392,7 +1525,7 @@ class CubeTreatment(LineFitting):
 
     def spatial_mask(self, mask_file, fname, bands=None, fit_cfg=None, mask_list=None, line_list=None,
                      log_ext_suffix='_LINELOG', min_method='least_squares', profile=None, shape=None, cont_source='central',
-                     err_from_bands=False, temp=10000.0, default_cfg_prefix='default', update_default=True,
+                     err_from_bands=False, temp=10000.0, scale_covar=True, lmfit_covar=False, default_cfg_prefix='default', update_default=True,
                      line_detection=False, progress_output='bar', plot_fit=False, header=None, join_output_files=True):
 
         """
@@ -1624,7 +1757,7 @@ class CubeTreatment(LineFitting):
                 spaxel.fit.frame(bands_in, spaxel_conf, line_list=line_list, min_method=min_method,
                                  line_detection=line_detection, profile=profile, shape=shape,
                                  cont_source=cont_source, err_from_bands=err_from_bands,
-                                 temp=temp, progress_output=None, plot_fit=None,
+                                 temp=temp, scale_covar=scale_covar, lmfit_covar=lmfit_covar, progress_output=None, plot_fit=None,
                                  obj_cfg_prefix=None, default_cfg_prefix=None, update_default=update_default)
 
                 # Count the number of measurements
@@ -1674,5 +1807,3 @@ class CubeTreatment(LineFitting):
                 join_fits_files(mask_log_files_list, output_comb_file, delete_after_join=join_output_files)
 
         return
-
-

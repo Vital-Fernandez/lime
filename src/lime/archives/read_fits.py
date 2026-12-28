@@ -295,8 +295,11 @@ def load_txt(text_address, **kwargs):
         key, value = line[1:].split(":", 1)
         params_dict[key.strip()] = value.strip()
 
+    # Column names from the header line (if any)
+    first_line = lines[0].strip() if lines else ''
+    column_names = first_line[1:].strip().split(kwargs.get('delimiter')) if first_line.startswith('#') else []
 
-    return out_array, params_dict
+    return out_array, column_names, params_dict
 
 
 def load_fits(fits_address, data_ext_list=None, hdr_ext_list=None, url_check=False):
@@ -560,14 +563,23 @@ class OpenFits:
         """
 
         # Read text file dividing the columns into the spectrum axis and the comments as its parameters
-        data_arr, params_dict = load_txt(file_address, **kwargs)
+        data_arr, column_names, params_dict = load_txt(file_address, **kwargs)
+
+        # Identify the columns by their header names, otherwise by their position
+        if (len(column_names) == data_arr.shape[1]) and ({'wave', 'flux'} <= set(column_names)):
+            columns = dict(zip(column_names, data_arr.T))
+        else:
+            columns = dict(zip(['wave', 'flux', 'err_flux', 'pixel_mask'], data_arr.T))
 
         # Unpack the columns into the spectrum axes
-        wave_array, flux_array = data_arr[:, 0], data_arr[:, 1]
+        wave_array, flux_array = columns['wave'], columns['flux']
 
         # Check if pixel error and masks are included
-        err_array = data_arr[:, 2] if data_arr.shape[1] > 2 else None
-        mask_array = data_arr[:, 3] if data_arr.shape[1] > 3 else None
+        err_array, mask_array = columns.get('err_flux'), columns.get('pixel_mask')
+
+        # Pixel components and their confidence
+        if ('comps' in columns) and ('conf_comps' in columns):
+            params_dict['comps'], params_dict['conf_comps'] = columns['comps'], columns['conf_comps']
 
         # Convert strings to expected format
         params_dict['redshift'] = float(params_dict['redshift']) if 'redshift' in params_dict else None

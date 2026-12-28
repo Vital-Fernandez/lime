@@ -112,3 +112,11 @@ N2_6548A_amp = 'expr:N2_6583A_amp/2.94'
 N2_6548A_kinem = 'N2_6583A'
 H1_6563A_k-1_center = 'value:6562,min:6561,max:6563'
 H1_6563A_k-1_sigma = 'expr:>1.0*H1_6563A_sigma'
+
+[ionic_opacity]
+NGC4861.LiMeAbs.fit_cfg.Fe2_1142A_b = 'Fe2_1143A+Fe2_1145A'
+NGC4861.LiMeAbs.fit_cfg.S3_1190A_b = 'S3_1190A+Si2_1190A+Si2_1193A'
+NGC4861.LiMeAbs.fit_cfg.S2_1260A_b = 'S2_1260A+Si2_1260A'
+NGC4861.LiMeAbs.fit_cfg.C2_1335A_b = 'C2_1335A+C2*_1336A+C2*_1335.7A'
+NGC4861.LiMeAbs.fit_cfg.orig.none.k-0.kinem = "C2_1335A"
+NGC4861.LiMeAbs.grouped_lines = ['Fe2_1142A_b', 'S3_1190A_b', 'C2_1335A_b', 'S2_1260A_b']

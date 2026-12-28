@@ -23,8 +23,8 @@ dependencies = ["astropy>=8.0",
 
 [project.optional-dependencies]
 full = ["asdf~=4.1",
-        "aspect-stable~=0.8",
-        "bokeh>=3.9",
+        "aspect-stable~=1.0",
+        "bokeh>=3.10",
         "mplcursors~=0.6",
         "openpyxl~=3.1",
         "PyLaTeX~=1.4",
@@ -50,5 +50,6 @@ markers = ["mpl: matplotlib image comparison tests"]
 addopts = "-p no:asdf_schema_tester"
 
 [tool.coverage.run]
+source = ["lime"]
 omit = ["src/lime/resources/generator_db.py",
         "src/lime/resources/generator_logo.py"]

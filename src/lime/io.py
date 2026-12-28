@@ -70,8 +70,7 @@ for obs_type in ('long_slit', 'cube'):
                 lime_cfg[f'instrument_params'][obs_type][inst][param] = None
 
 # Dictionary with the parameter formart
-_LOG_COLUMNS = dict(zip(_PARAMS_CONF_TABLE.index.values,
-                        _PARAMS_CONF_TABLE.loc[:, 'Norm_by_flux':'dtype'].values))
+_LOG_COLUMNS = dict(zip(_PARAMS_CONF_TABLE.index.values, _PARAMS_CONF_TABLE.loc[:, 'Norm_by_flux':'dtype'].values))
 
 # Parameters notation latex formatDictionary with the parameter formart
 _LOG_COLUMNS_LATEX = dict(zip(_PARAMS_CONF_TABLE.index.values,
@@ -80,24 +79,105 @@ _LOG_COLUMNS_LATEX = dict(zip(_PARAMS_CONF_TABLE.index.values,
 # Array with the parameters to be included in the output log
 _LOG_EXPORT = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Export_log.to_numpy().astype(bool)].index.to_numpy()
 _LOG_EXPORT_TYPES = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Export_log.to_numpy().astype(bool)].dtype.to_numpy()
+
+_OPACITY_EXPORT = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Export_opacity.to_numpy().astype(bool)].index.to_numpy()
+_OPACITY_EXPORT_TYPES = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Export_opacity.to_numpy().astype(bool)].dtype.to_numpy()
+
 _LOG_EXPORT_DICT = dict(zip(_LOG_EXPORT, _LOG_EXPORT_TYPES))
 _LOG_EXPORT_RECARR = np.dtype(list(_LOG_EXPORT_DICT.items()))
+_OPACITY_EXPORT_RECARR =  np.dtype(list(dict(zip(_OPACITY_EXPORT, _OPACITY_EXPORT_TYPES)).items()))
 
 # Attributes from the profile fittings
 _ATTRIBUTES_PROFILE = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Profile_attributes.to_numpy().astype(bool)].index.to_numpy()
 _RANGE_PROFILE_FIT = np.arange(_ATTRIBUTES_PROFILE.size)
 
-# Attributes with measurements for log
+# # Attributes with measurements for log
 _ATTRIBUTES_FIT = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Fit_attributes.to_numpy().astype(bool)].index.to_numpy()
 _RANGE_ATTRIBUTES_FIT = np.arange(_ATTRIBUTES_FIT.size)
+# Measurement attributes written to each frame kind (same order as the frame columns)
+# _LOG_ATTRIBUTES = tuple(c for c in _LOG_EXPORT if c in _ATTRIBUTES_FIT)
+# _OPACITY_ATTRIBUTES = tuple(c for c in _OPACITY_EXPORT if c in _ATTRIBUTES_FIT)
+#
+# _KIND_ATTRIBUTES = {'flux': tuple(c for c in _LOG_EXPORT if c in _ATTRIBUTES_FIT),
+#                     'opacity': tuple(c for c in _OPACITY_EXPORT if c in _ATTRIBUTES_FIT)}
+# _RANGE_ATTRIBUTES = {'flux': tuple(c for c in _LOG_EXPORT if c in _ATTRIBUTES_FIT),
+#                     'opacity': tuple(c for c in _OPACITY_EXPORT if c in _ATTRIBUTES_FIT)}
+
+# Attributes with measurements for each frame kind (export column & fit attributes)
+_ATTRIBUTES_FIT_FLUX = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Export_log.to_numpy().astype(bool) & _PARAMS_CONF_TABLE.Fit_attributes.to_numpy().astype(bool)].index.to_numpy()
+_ATTRIBUTES_FIT_OPACITY = _PARAMS_CONF_TABLE.loc[_PARAMS_CONF_TABLE.Export_opacity.to_numpy().astype(bool) & _PARAMS_CONF_TABLE.Fit_attributes.to_numpy().astype(bool)].index.to_numpy()
+
+_KIND_ATTRIBUTES = {'flux': _ATTRIBUTES_FIT_FLUX, 'opacity': _ATTRIBUTES_FIT_OPACITY}
+_RANGE_ATTRIBUTES =  {'flux': np.arange(_ATTRIBUTES_FIT_FLUX.size), 'opacity': np.arange(_ATTRIBUTES_FIT_OPACITY.size)}
 
 # Dictionary with the parameter dtypes
-_LOG_TYPES_DICT = dict(zip(_PARAMS_CONF_TABLE.index.to_numpy(),
-                           _PARAMS_CONF_TABLE.dtype.to_numpy()))
+_LOG_TYPES_DICT = dict(zip(_PARAMS_CONF_TABLE.index.to_numpy(), _PARAMS_CONF_TABLE.dtype.to_numpy()))
+_LOG_FLOAT_DTYPES = {col: 'float64' for col, dt in _LOG_EXPORT_DICT.items() if dt.startswith('<f')}
+
+_FRAME_DTYPES = {'flux': _LOG_EXPORT_RECARR, 'opacity': _OPACITY_EXPORT_RECARR}
+
+
 
 
 class LiMe_Error(Exception):
     """LiMe exception function"""
+
+
+_KIND_COLUMNS = {'flux':    ('intg_flux', 'intg_flux_err'),
+                 'opacity': ('logN', 'logN_err'),
+                 'bands':   ('w1', 'w6')}                # replaces _KIND_MARKER
+
+
+def _kind_span(df, kind):
+
+    # Columns that define the frame type (None if any end of the span is missing)
+    first, last = _KIND_COLUMNS[kind]
+    if first in df.columns and last in df.columns:
+        return df.loc[:, first:last]
+
+    return None
+
+
+def infer_frame_kind(df):
+
+    flux, opacity, bands = (_kind_span(df, kind) for kind in ('flux', 'opacity', 'bands'))
+
+    # Opacity-only frame, or (legacy flux files) a frame with measured logN values
+    if opacity is not None and (flux is None or opacity.notna().to_numpy().any()):
+        return 'opacity'
+
+    if flux is not None:
+        return 'flux'
+
+    # Measurement frames also have w1:w6, so bands is the last resort
+    if bands is not None:
+        return 'bands'
+
+    return None
+
+
+def assign_frame_kind(df):
+
+    # Label the frame if it has no type and the columns allow to infer it
+    if df.attrs.get('kind') is None:
+        kind = infer_frame_kind(df)
+        if kind is not None:
+            df.attrs['kind'] = kind
+
+    return df.attrs.get('kind')
+
+
+def deep_dict_update(base_dict, new_dict):
+
+    # Recursive update: the new_dict entries overwrite those in base_dict at every level of nested dictionaries
+    output_dict = {**base_dict}
+    for key, value in new_dict.items():
+        if isinstance(value, dict) and isinstance(output_dict.get(key), dict):
+            output_dict[key] = deep_dict_update(output_dict[key], value)
+        else:
+            output_dict[key] = value
+
+    return output_dict
 
 
 def strtobool(val):
@@ -116,12 +196,30 @@ def strtobool(val):
         raise ValueError("invalid truth value %r" % (val,))
 
 
+def hdu_to_pandas(hdu):
+
+    # Convert from numpy records -> DataFrame
+    df_log = pd.DataFrame.from_records(data=hdu, index='index')
+
+    # Remove the index entry
+    df_log.index.name = None
+
+    # FITS stores big-endian: cast float columns to native byte order #TODO this should be an input
+    df_log = df_log.astype({c: t for c, t in _LOG_FLOAT_DTYPES.items() if c in df_log.columns})
+
+    return df_log
+
+
 def hdu_to_log_df(file_path, page_name):
 
     with fits.open(file_path) as hdul:
         hdu_log = hdul[page_name].data
 
     df_log = pd.DataFrame.from_records(data=hdu_log, index='index')
+    df_log.index.name = None
+
+    # FITS stores big-endian: cast float columns to native byte order #TODO this should be an input
+    df_log = df_log.astype({c: t for c, t in _LOG_FLOAT_DTYPES.items() if c in df_log.columns})
 
     return df_log
 
@@ -311,7 +409,7 @@ def save_cfg(output_file, param_dict, section_name=None, clear_section=False, ov
     return
 
 
-def load_frame(fname, page: str = 'FRAME', levels: list = ['id', 'line']):
+def load_frame(fname, page: str = 'LINEFRAME', levels: list = ['id', 'line']):
 
     """
     Loads a lines frame (pandas.DataFrame) from various file formats.
@@ -383,42 +481,40 @@ def load_frame(fname, page: str = 'FRAME', levels: list = ['id', 'line']):
     else:
         file_name, file_type = fname, 'UploadedFile'
 
-
     try:
 
-        # Fits file:
-        if file_type == '.fits':
-            log = hdu_to_log_df(log_path, page)
+        match file_type:
 
-        # Excel table
-        elif file_type in ['.xlsx' or '.xls']:
-            log = pd.read_excel(log_path, sheet_name=page, header=0, index_col=0)
+            # Fits file:
+            case '.fits':
+                log = hdu_to_log_df(log_path, page)
 
-        # ASDF file
-        elif file_type == '.asdf':
-            with asdf.open(log_path) as af:
-                log_RA = af[page]
-                log = pd.DataFrame.from_records(log_RA, columns=log_RA.dtype.names)
-                log.set_index('index', inplace=True)
+            # Excel table
+            case '.xlsx' | '.xls':
+                log = pd.read_excel(log_path, sheet_name=page, header=0, index_col=0)
 
-                # # Change 'nan' to np.nan
-                # idcs_nan_str = log['group_label'] == 'none'
-                # log.loc[idcs_nan_str, 'group_label'] = None
+            # ASDF file
+            case '.asdf':
+                with asdf.open(log_path) as af:
+                    log_RA = af[page]
+                    log = pd.DataFrame.from_records(log_RA, columns=log_RA.dtype.names)
+                    log.set_index('index', inplace=True)
 
-        # Text file
-        elif file_type == '.txt':
-            log = pd.read_csv(log_path, sep=r'\s+', header=0, index_col=0, comment='#')
+            # Text file
+            case '.txt':
+                log = pd.read_csv(log_path, sep=r'\s+', header=0, index_col=0, comment='#')
 
-        # Uploaded file from streamlit
-        elif file_type == 'UploadedFile':
-            log = pd.read_csv(file_name, sep=r'\s+', header=0, index_col=0, comment='#')
+            # Uploaded file from streamlit
+            case 'UploadedFile':
+                log = pd.read_csv(file_name, sep=r'\s+', header=0, index_col=0, comment='#')
 
-        elif file_type == '.csv':
-            log = pd.read_csv(log_path, sep=',', header=0, index_col=0, comment='#')
+            # Comma-separated table
+            case '.csv':
+                log = pd.read_csv(log_path, sep=',', header=0, index_col=0, comment='#')
 
-        else:
-            _logger.warning(f'File type {file_type} is not recognized. This can cause issues reading the log.')
-            log = pd.read_csv(log_path, sep=r'\s+', header=0, index_col=0)
+            case _:
+                _logger.warning(f'File type {file_type} is not recognized. This can cause issues reading the log.')
+                log = pd.read_csv(log_path, sep=r'\s+', header=0, index_col=0)
 
     except ValueError as e:
         exit(f'\nERROR: LiMe could not open {file_type} file at {log_path}\n{e}')
@@ -427,10 +523,13 @@ def load_frame(fname, page: str = 'FRAME', levels: list = ['id', 'line']):
     if log.columns.isin(levels).sum() == len(levels):
         log.set_index(levels, inplace=True)
 
+    # Infer the dataframe kind
+    assign_frame_kind(log)
+
     return log
 
 
-def save_frame(fname, dataframe, page='FRAME', parameters='all', header=None, column_dtypes=None,
+def save_frame(fname, dataframe, page='LINEFRAME', parameters='all', header=None, column_dtypes=None,
                safe_version=True, **kwargs):
 
     """
@@ -511,9 +610,7 @@ def save_frame(fname, dataframe, page='FRAME', parameters='all', header=None, co
             else:
                 parameters_list = np.atleast_1d(parameters)
 
-            # lines_log = log[parameters_list]
             lines_log = log[log.columns.intersection(parameters_list)]
-
         else:
             lines_log = log
 
@@ -631,7 +728,7 @@ def save_frame(fname, dataframe, page='FRAME', parameters='all', header=None, co
     return
 
 
-def results_to_log(line, log, norm_flux):
+def results_to_log(line, log, norm_flux, kind):
 
     # Loop through the line components
     for i, comp in enumerate(line.list_comps if line.group == 'b' else [line]):
@@ -656,8 +753,8 @@ def results_to_log(line, log, norm_flux):
         log.at[comp.label, 'pixel_mask'] = line.pixel_mask
 
         # Treat every line
-        for j in _RANGE_ATTRIBUTES_FIT:
-            param = _ATTRIBUTES_FIT[j]
+        for j in _RANGE_ATTRIBUTES[kind]:
+            param = _KIND_ATTRIBUTES[kind][j]
             param_value = line.measurements.__getattribute__(param)
 
             # Get component parameter
@@ -675,31 +772,8 @@ def results_to_log(line, log, norm_flux):
     return
 
 
-def check_file_dataframe(df_variable, variable_type=pd.DataFrame, ext='FRAME', sample_levels=['id', 'line'],
-                         copy_input=True, verbose=True):
-
-    if isinstance(df_variable, variable_type):
-        if copy_input:
-            output = df_variable.copy()
-        else:
-            output = df_variable
-
-    elif isinstance(df_variable, (str, Path)):
-        input_path = Path(df_variable)
-        if input_path.is_file():
-            output = load_frame(df_variable, page=ext, levels=sample_levels)
-        else:
-            if verbose:
-                _logger.warning(f'Lines bands file not found at {df_variable}')
-            output = None
-    else:
-        output = df_variable
-
-    return output
-
-
 def check_fit_conf(fit_conf, default_key, obj_key, update_default=True, group_list=None, fit_cfg_suffix='_line_fitting',
-                   line_detection=False):
+                   line_detection=False, deep_update=False):
 
     # Check that there is an input configuration
     if fit_conf is not None:
@@ -749,8 +823,11 @@ def check_fit_conf(fit_conf, default_key, obj_key, update_default=True, group_li
             custom_cfg = {} if custom_cfg is None else custom_cfg
             custom_detect = custom_cfg.get('line_detection', {})
 
-            # Update default configuration if requested else use only custom
-            output_cfg = {**default_cfg, **custom_cfg} if update_default else (custom_cfg if custom_cfg else default_cfg)
+            # Update default configuration if requested (deep update for nested entries) else use only custom
+            if update_default:
+                output_cfg = deep_dict_update(default_cfg, custom_cfg) if deep_update else {**default_cfg, **custom_cfg}
+            else:
+                output_cfg = custom_cfg if custom_cfg else default_cfg
 
             # Update default detection if requested else use only custom
             if line_detection:
@@ -854,7 +931,6 @@ def log_parameters_calculation(input_log, parameter_list, formulae_list):
 
 
     return
-
 
 
 def log_to_HDU(log, ext_name=None, column_dtypes=None, header_dict=None):
@@ -1018,6 +1094,5 @@ def check_file_array_mask(var, mask_list=None):
     return mask_dict
 
 
-# _PARENT_BANDS = load_frame(_LINES_DATABASE_FILE)
 
 

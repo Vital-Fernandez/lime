@@ -117,3 +117,35 @@ kcwi.units_wave = "AA"
 kcwi.units_flux = "1e16*FLAM"
 kcwi.pixel_mask = "nan"
 kcwi.id_label = 'null'
+
+[voigt_default_params.b]
+H1    = 100
+Al2   = 10
+C2    = 10
+"C2*" = 10
+Fe2   = 10
+N1    = 10
+Ni2   = 10
+O1    = 10
+P2    = 10
+S2    = 10
+S3    = 10
+Si2   = 10
+Si3   = 10
+Si4   = 10
+
+[voigt_default_params.logN]
+H1    = 20
+Al2   = 13
+C2    = 14.5
+"C2*" = 14
+Fe2   = 14
+N1    = 15
+Ni2   = 14
+O1    = 15
+P2    = 14
+S2    = 15
+S3    = 15
+Si2   = 14
+Si3   = 14
+Si4   = 14
