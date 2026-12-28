@@ -23,7 +23,7 @@ dependencies = ["astropy>=8.0",
 
 [project.optional-dependencies]
 full = ["asdf~=4.1",
-        "aspect-stable~=0.8",
+        "aspect-stable~=1.0",
         "bokeh>=3.10",
         "mplcursors~=0.6",
         "openpyxl~=3.1",
