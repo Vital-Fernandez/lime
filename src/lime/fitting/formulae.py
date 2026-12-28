@@ -9,6 +9,7 @@ k_GaussArea = np.sqrt(2 * np.pi)
 sqrt2 = np.sqrt(2)
 k_gFWHM = 2 * np.sqrt(2 * np.log(2))   # Gaussian FWHM = k_gFWHM * sigma
 k_eFWHM = 2 * np.log(2)                # Exponential FWHM = k_eFWHM / alpha
+c_KMpS = 299792.458  # Speed of light in Km/s
 
 tiny = 1.0e-15
 

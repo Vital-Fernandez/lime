@@ -1,7 +1,7 @@
 from lime.inference.intensity_threshold import LineFinder
 
 try:
-    from aspect.workflow import ComponentsDetector
+    from aspect.workflow import SpectrumDetector
     aspect_check = True
 except ImportError:
     aspect_check = False
@@ -20,13 +20,13 @@ if not aspect_check:
             return
 
 else:
-    class FeatureDetection(LineFinder, ComponentsDetector):
+    class FeatureDetection(LineFinder, SpectrumDetector):
 
         def __init__(self, spectrum):
 
             # Instantiate the dependencies
             LineFinder.__init__(self)
-            ComponentsDetector.__init__(self, spectrum)
+            SpectrumDetector.__init__(self, spectrum)
 
             # Lime spectrum object with the scientific data
             self._spec = spectrum

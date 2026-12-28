@@ -610,8 +610,19 @@ class Spectrum:
 
         input_args = {**fits_args, **{k: v for k, v in input_args.items() if v is not None}}
 
+        # Pixel components (from text files) are not constructor arguments
+        comps, conf_comps = input_args.pop('comps', None), input_args.pop('conf_comps', None)
+
         # Create the LiMe object
-        return cls(**input_args)
+        spec = cls(**input_args)
+
+        # Restore the pixel components with the same wavelength cropping as the spectrum
+        if comps is not None:
+            _, comps, conf_comps, _ = cropping_spectrum(input_args.get('crop_waves'), None, input_args['input_wave'],
+                                                        comps, conf_comps, None)
+            spec.infer.pred_arr, spec.infer.conf_arr = comps.astype(np.int64), conf_comps.astype(np.int64)
+
+        return spec
 
     @classmethod
     def from_survey(cls, target_id, survey, mask_flux_entries=None, **kwargs):
@@ -948,7 +959,8 @@ class Spectrum:
 
         return
 
-    def save_spectrum(self, fname=None, line_label=None, ref_frame=None, split_components=False, **kwargs):
+    def save_spectrum(self, fname=None, line_label=None, ref_frame=None, split_components=False, include_comps=False,
+                      **kwargs):
 
         """Save or return the spectrum data, with the option to include the fitted profiles if available.
 
@@ -982,6 +994,10 @@ class Spectrum:
             name). When ``False`` (default) all components are summed into a single
             column labelled with ``line_label``. For ionic absorptions measurements
             each column is the profile of a transition in the line group.
+        include_comps : bool, optional
+            When ``True``, append the pixel components from ``infer.components()`` as the ``comps`` column and their
+            confidence as the ``conf_comps`` column. These are recovered by ``Spectrum.from_file`` with
+            ``instrument='text'``. Default is ``False``.
         **kwargs
             Additional keyword arguments forwarded to :func:`numpy.savetxt`. Common
             overrides include ``delimiter``, ``header``, and ``footer``. Defaults
@@ -1106,6 +1122,14 @@ class Spectrum:
             # Add the line list to the headers
             headers = np.append(headers, line_hdrs)
 
+        # Add the components headers if requested and available
+        pred_arr, conf_arr = getattr(self.infer, 'pred_arr', None), getattr(self.infer, 'conf_arr', None)
+        comps_check = include_comps and (pred_arr is not None)
+        if comps_check:
+            headers = np.append(headers, ['comps', 'conf_comps'])
+        elif include_comps:
+            _logger.warning(f'The observation does not have a components array. Please run "Spectrum.infer.components"')
+
         # Container for the data
         out_arr = np.full((self.wave.data[idcs[0]: idcs[1]].size, len(headers)), np.nan)
 
@@ -1126,6 +1150,11 @@ class Spectrum:
             for i, line_comp in enumerate(line_hdrs):
                 out_arr[:, 4 + i] = gaussian_arr[:, i]
 
+        # Add the pixel components and their confidence on the last columns
+        if comps_check:
+            out_arr[:, -2] = pred_arr[idcs[0]: idcs[1]]
+            out_arr[:, -1] = conf_arr[idcs[0]: idcs[1]]
+
         # Crop array if some columns are missing
         nan_columns = np.zeros(out_arr.shape[1]).astype(bool)
         nan_columns[:4] = np.all(np.isnan(out_arr[:, :4]), axis=0)
@@ -1137,6 +1166,7 @@ class Spectrum:
         # Formatting for the data
         spec_hdrs_list = ['%.18e', '%.18e', '%.18e', '%d']
         spec_hdrs_list = spec_hdrs_list + ['%.18e'] * len(line_hdrs) if line_measured else spec_hdrs_list
+        spec_hdrs_list = spec_hdrs_list + ['%d', '%d'] if comps_check else spec_hdrs_list
         array_fmt = np.array(spec_hdrs_list)
         array_fmt = list(array_fmt[~nan_columns])
 

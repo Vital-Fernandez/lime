@@ -11,6 +11,7 @@ from lime.tools import res_power_approx
 
 try:
     import aspect
+    from aspect.zkey import redshift_key
     aspect_check = True
 except ImportError:
     aspect_check = False
@@ -118,83 +119,55 @@ def compile_Rmin_arr(bands, map_bands_Rname=None):
     return Rmin_arr
 
 
-def redshift_key_method(spec, bands, z_min, z_max, delta_z, pred_arr, components_number, band_vsigma,
-                        method, map_band_R=None, sig_digits=2, detection_only=True, plot_results=False, fig_cfg=None):
+def redshift_key_method(spec, bands, z_min, z_max, delta_z, pred_arr, comps_list, band_vsigma, map_band_R=None,
+                        sig_digits=2, plot_results=False, fig_cfg=None):
 
-    # Use the detection bands if provided
-    if (pred_arr is not None) and (components_number is not None):
-        idcs_lines = np.isin(pred_arr, components_number)
-    else:
-        idcs_lines = None
+    """
+    Redshift key measurement with aspect.zkey.redshift_key. Returns z_flux, z_pixel and z_flag, where the flag is
+    0 (no lines), 1 (one line or no match), 2 (the two techniques disagree) or 3 (they agree).
+    """
+
+    # No detection array: the measurement is not possible
+    if pred_arr is None:
         _logger.warning('The input spectrum does not have a components array from a previuos detection')
+        return None, None, 0
 
-    # Continue with measurement
-    z_infer_flux = None
-    z_infer_pixel = None
-    if idcs_lines is not None:
+    # Check the resolving power constraints lines are in the bands table (raises ValueError otherwise)
+    compile_Rmin_arr(bands, map_band_R)
 
-        # If there is only one line return nan
-        match comp_counter(idcs_lines):
-            case 0:
-                return None, None # No components
-            case 1:
-                return np.nan, np.nan # Only one line
+    # Inputs for the measurement
+    wave_arr = spec.wave.data
+    flux_mask = np.ma.getmaskarray(spec.flux)
+    theo_lambda = bands.wavelength.to_numpy()
+    line_labels = bands.index.to_numpy()
 
-        # Extract the data
-        wave_arr = spec.wave.data
-        flux_arr = spec.flux.data
+    # Run the measurement
+    z_flux, z_pixel, z_flag, z_arr, flux_sum, pixel_count = redshift_key(wave_arr, spec.flux.data, pred_arr,
+                                                                         theo_lambda, z_min=z_min, z_max=z_max,
+                                                                         delta_z=delta_z, comps_list=comps_list,
+                                                                         band_vsigma=band_vsigma,
+                                                                         res_power=spec.res_power,
+                                                                         line_labels=line_labels,
+                                                                         map_band_R=map_band_R,
+                                                                         sig_digits=sig_digits,
+                                                                         flux_mask=flux_mask, return_curves=True)
 
-        # Compute the resolving power if necessary
+    # Plot the redshift key for a measurement with two or more lines
+    if plot_results and (z_flag >= 2):
         res_power = spec.res_power if spec.res_power is not None else res_power_approx(wave_arr)
-
-        # Lines selection
-        theo_lambda = bands.wavelength.to_numpy()
-
-        # Compute the redshift range
-        if delta_z is None:
-            delta_arr = np.diff(wave_arr)
-            delta_z = np.median(delta_arr)/np.median(wave_arr)
-        z_arr = np.arange(z_min, z_max + 0.5 * delta_z, delta_z)
-
-        # Parameters for the brute analysis
+        res_power = np.full(wave_arr.size, res_power) if np.isscalar(res_power) else res_power
         wave_matrix = np.tile(wave_arr, (theo_lambda.size, 1))
-        flux_sum = np.zeros(z_arr.size)
-        pixel_count = np.zeros(z_arr.size)
-
-        # Combine line and pixel_mask
-        mask = ~spec.flux.mask & idcs_lines
-
-        # Minimim R dictionary
-        map_index_R = compile_Rmin_arr(bands, map_band_R)
-
-        # Loop through the redshift steps
-        for i, z_i in enumerate(z_arr):
-
-            # Generate the redshift key
-            gauss_arr = compute_gaussian_ridges(z_i, theo_lambda, wave_matrix, 1, band_vsigma, res_power, Rmin_arr=map_index_R)
-
-            # Null gauss case
-            if gauss_arr is None:
-                flux_sum[i] = 0
-                pixel_count[i] = 0
-
-            # Compute cumulative flux or pixel-number sum
-            else:
-                # Check more than one line
-                if comp_counter((gauss_arr * mask) > 0.001) >= 2:
-                    flux_sum[i] = np.sum(flux_arr[mask] * gauss_arr[mask])
-                    pixel_count[i] = np.sum(idcs_lines[mask] * gauss_arr[mask])
-
-        z_infer_flux = np.round(z_arr[np.argmax(flux_sum)], decimals=sig_digits)
-        z_infer_pixel = np.round(z_arr[np.argmax(pixel_count)], decimals=sig_digits)
-
-    if plot_results and (z_infer_flux is not None):
-        flux_bands = compute_gaussian_ridges(z_infer_flux, theo_lambda, wave_matrix, 1, band_vsigma, res_power, Rmin_arr=map_index_R)
-        pixel_bands = compute_gaussian_ridges(z_infer_pixel, theo_lambda, wave_matrix, 1, band_vsigma, res_power, Rmin_arr=map_index_R)
-        redshift_key_evaluation(spec, z_arr, mask, z_infer_flux, z_infer_pixel, flux_bands, pixel_bands, flux_sum, pixel_count,
+        Rmin_arr = compile_Rmin_arr(bands, map_band_R)
+        flux_bands = compute_gaussian_ridges(z_flux, theo_lambda, wave_matrix, 1, band_vsigma, res_power,
+                                             Rmin_arr=Rmin_arr)
+        pixel_bands = compute_gaussian_ridges(z_pixel, theo_lambda, wave_matrix, 1, band_vsigma, res_power,
+                                              Rmin_arr=Rmin_arr)
+        components_number = np.array([aspect.cfg['shape_number'][comp] for comp in comps_list])
+        mask = ~flux_mask & np.isin(pred_arr, components_number)
+        redshift_key_evaluation(spec, z_arr, mask, z_flux, z_pixel, flux_bands, pixel_bands, flux_sum, pixel_count,
                                 fname=plot_results if isinstance(plot_results, (str, Path)) else None, fig_cfg=fig_cfg)
 
-    return z_infer_flux, z_infer_pixel
+    return z_flux, z_pixel, int(z_flag)
 
 
 class RedshiftFitting:
@@ -205,39 +178,37 @@ class RedshiftFitting:
 
     def redshift(self, bands, z_min=0, z_max=12, delta_z=None,  mode='key', comps_list=['emission', 'doublet-em'],
                  detection_only=True, band_vsigma=70, map_min_R=None, sig_digits=2, plot_results=False,
-                 fig_cfg=None):
+                 fig_cfg=None, return_flag=False):
 
-        '''
-        bands, z_min, z_max, z_nsteps, idcs_lines, res_power, sigma_factor, sig_digits=2,
-                                detection_only=True, plot_results=False
-        '''
+        """
+        Blind redshift measurement from the ASPECT components detection (aspect.zkey.redshift_key).
+
+        Returns z_flux and z_pixel (the flux-sum and pixel-count redshifts). With return_flag=True it also returns
+        z_flag: 0 no lines, 1 one line or no match, 2 the two techniques disagree, 3 they agree (relative tolerance
+        0.05). The redshifts are np.nan for flags 0 and 1, and None if there is no components detection array.
+        """
 
         # Check that ASPECT is available
+        pred_arr = None
         if not aspect_check:
-            _logger.info("ASPECT has not been installed the redshift measurements won't be constrained to lines")
+            _logger.warning("ASPECT has not been installed: the redshift key measurement is not available")
 
         # Get the features array
-        pred_arr, conf_arr = None, None
-        if aspect_check:
-            if self._spec.infer.pred_arr is None:
-                _logger.warning("The observation does not have a components detection array please run ASPECT")
-            else:
-                pred_arr, conf_arr = self._spec.infer.pred_arr, self._spec.infer.conf_arr
+        elif self._spec.infer.pred_arr is None:
+            _logger.warning("The observation does not have a components detection array please run ASPECT")
 
-        # Get the reference for the components
-        components_number = np.empty(len(comps_list)).astype(int)
-        for i, comp in enumerate(comps_list):
-            components_number[i] = aspect.cfg['shape_number'][comp]
+        else:
+            pred_arr = self._spec.infer.pred_arr
 
         # Set the type of fitting and the components to use
         match mode:
             case 'key':
-                z_flux, z_xor = redshift_key_method(self._spec, bands, z_min, z_max, delta_z, pred_arr, components_number,
-                                                    band_vsigma, mode, map_band_R=map_min_R, sig_digits=sig_digits,
-                                                    detection_only=detection_only, plot_results=plot_results, fig_cfg=fig_cfg)
+                z_flux, z_pixel, z_flag = redshift_key_method(self._spec, bands, z_min, z_max, delta_z, pred_arr,
+                                                              comps_list, band_vsigma, map_band_R=map_min_R,
+                                                              sig_digits=sig_digits, plot_results=plot_results,
+                                                              fig_cfg=fig_cfg)
 
             case _:
-                raise KeyError(f'Input redshift fitting technique "{mode}" is not recognized, please use: '
-                                 f'"key" or "xor"')
+                raise KeyError(f'Input redshift fitting technique "{mode}" is not recognized, please use: "key"')
 
-        return z_flux, z_xor
+        return (z_flux, z_pixel, z_flag) if return_flag else (z_flux, z_pixel)

@@ -161,23 +161,26 @@ class TestRedshiftTools:
         return
 
 
+@aspect_required
 class TestRedshiftKeyMethod:
+
+    comps = ['emission']
 
     def test_key_method(self):
 
-        z_flux, z_pixel = redshift_key_method(spec, bands, 0, 2, None, pred_array, comps_arr,
-                                              vsigma, method='key', sig_digits=4)
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0, 2, None, pred_array, self.comps, vsigma,
+                                                      sig_digits=4)
 
         assert np.isclose(z_flux, z_true, atol=2 * delta_z_pix)
         assert np.isclose(z_pixel, z_true, atol=2 * delta_z_pix)
+        assert z_flag == 3
 
         return
 
     def test_key_method_delta_z(self):
 
-        z_flux, z_pixel = redshift_key_method(spec, bands, 0.4, 0.6, 0.001,
-                                              pred_array, comps_arr, vsigma, method='key',
-                                              sig_digits=3)
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0.4, 0.6, 0.001, pred_array, self.comps, vsigma,
+                                                      sig_digits=3)
 
         assert np.isclose(z_flux, z_true, atol=0.001)
         assert np.isclose(z_pixel, z_true, atol=0.001)
@@ -187,8 +190,8 @@ class TestRedshiftKeyMethod:
     def test_key_method_sig_digits(self):
 
         for sig_digits in (1, 2, 3):
-            z_flux, z_pixel = redshift_key_method(spec, bands, 0, 2, None, pred_array, comps_arr, vsigma, 'key',
-                                                  sig_digits=sig_digits)
+            z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0, 2, None, pred_array, self.comps, vsigma,
+                                                          sig_digits=sig_digits)
 
             assert np.isclose(z_flux, np.round(z_true, sig_digits))
             assert np.isclose(z_pixel, np.round(z_true, sig_digits))
@@ -199,19 +202,18 @@ class TestRedshiftKeyMethod:
 
         # No components array
         with caplog.at_level(logging.WARNING, logger='LiMe'):
-            output = redshift_key_method(spec, bands, 0, 2, None, None, comps_arr, vsigma, 'key')
-        assert output == (None, None)
+            output = redshift_key_method(spec, bands, 0, 2, None, None, self.comps, vsigma)
+        assert output == (None, None, 0)
         assert 'does not have a components array' in caplog.text
-
-        # No components reference
-        assert redshift_key_method(spec, bands, 0, 2, None, pred_array, None, vsigma, 'key') == (None, None)
 
         # No lines in the components array
         pred_empty = np.zeros(wave_array.size, dtype=int)
-        assert redshift_key_method(spec, bands, 0, 2, None, pred_empty, comps_arr, vsigma, 'key') == (None, None)
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0, 2, None, pred_empty, self.comps, vsigma)
+        assert np.isnan(z_flux) and np.isnan(z_pixel) and z_flag == 0
 
         # Components array without the requested shapes
-        assert redshift_key_method(spec, bands, 0, 2, None, pred_array, comps_arr + 1, vsigma, 'key') == (None, None)
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0, 2, None, pred_array, ['doublet-em'], vsigma)
+        assert np.isnan(z_flux) and np.isnan(z_pixel) and z_flag == 0
 
         return
 
@@ -222,10 +224,22 @@ class TestRedshiftKeyMethod:
         pred_single = np.zeros(wave_array.size, dtype=int)
         pred_single[idx_line - 3:idx_line + 4] = emis_number
 
-        z_flux, z_pixel = redshift_key_method(spec, bands, 0, 2, None, pred_single, comps_arr, vsigma, 'key')
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0, 2, None, pred_single, self.comps, vsigma)
 
         assert np.isnan(z_flux)
         assert np.isnan(z_pixel)
+        assert z_flag == 1
+
+        return
+
+    def test_key_method_no_match(self):
+
+        # Two lines which do not match any redshift of the input lines within the search range
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 2.0, 2.5, None, pred_array, self.comps, vsigma)
+
+        assert np.isnan(z_flux)
+        assert np.isnan(z_pixel)
+        assert z_flag == 1
 
         return
 
@@ -235,8 +249,8 @@ class TestRedshiftKeyMethod:
         pixel_mask = np.abs(wave_array - 4861.0 * (1 + z_true)) < 20
         spec_mask = lime.Spectrum(wave_array, flux_array, err_array, redshift=0, pixel_mask=pixel_mask)
 
-        z_flux, z_pixel = redshift_key_method(spec_mask, bands, 0, 2, None, pred_array, comps_arr, vsigma, 'key',
-                                              sig_digits=3)
+        z_flux, z_pixel, z_flag = redshift_key_method(spec_mask, bands, 0, 2, None, pred_array, self.comps, vsigma,
+                                                      sig_digits=3)
 
         assert np.isclose(z_flux, z_true, atol=0.001)
         assert np.isclose(z_pixel, z_true, atol=0.001)
@@ -246,20 +260,20 @@ class TestRedshiftKeyMethod:
     def test_key_method_min_R(self):
 
         # Requirement fulfilled by the observation
-        z_flux, z_pixel = redshift_key_method(spec, bands, 0, 2, None, pred_array, comps_arr, vsigma, 'key',
-                                              map_band_R={10: ['O3_4959A', 'O3_5007A']}, sig_digits=3)
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0, 2, None, pred_array, self.comps, vsigma,
+                                                      map_band_R={10: ['O3_4959A', 'O3_5007A']}, sig_digits=3)
         assert np.isclose(z_flux, z_true, atol=0.001)
         assert np.isclose(z_pixel, z_true, atol=0.001)
 
         # Lines excluded from the key (remaining ones still constrain the redshift)
-        z_flux, z_pixel = redshift_key_method(spec, bands, 0, 2, None, pred_array, comps_arr, vsigma, 'key',
-                                              map_band_R={1e7: ['O2_3726A', 'H1_4861A']}, sig_digits=3)
+        z_flux, z_pixel, z_flag = redshift_key_method(spec, bands, 0, 2, None, pred_array, self.comps, vsigma,
+                                                      map_band_R={1e7: ['O2_3726A', 'H1_4861A']}, sig_digits=3)
         assert np.isclose(z_flux, z_true, atol=0.001)
         assert np.isclose(z_pixel, z_true, atol=0.001)
 
         # Lines missing from the bands table
         with pytest.raises(ValueError):
-            redshift_key_method(spec, bands, 0, 2, None, pred_array, comps_arr, vsigma, 'key',
+            redshift_key_method(spec, bands, 0, 2, None, pred_array, self.comps, vsigma,
                                 map_band_R={1000: ['He2_4686A']})
 
         return
@@ -303,7 +317,8 @@ class TestRedshiftFit:
         spec0 = lime.Spectrum(wave_array, flux_array, err_array, redshift=0)
         spec0.infer.pred_arr = np.where(pred_array == emis_number, doublet_number, pred_array)
 
-        assert spec0.fit.redshift(bands, z_max=2, comps_list=['emission']) == (None, None)
+        z_flux, z_pixel = spec0.fit.redshift(bands, z_max=2, comps_list=['emission'])
+        assert np.isnan(z_flux) and np.isnan(z_pixel)
 
         z_flux, z_pixel = spec0.fit.redshift(bands, z_max=2, comps_list=['doublet-em'], sig_digits=3)
         assert np.isclose(z_flux, z_true, atol=0.001)
@@ -336,6 +351,20 @@ class TestRedshiftFit:
 
         assert output == (None, None)
         assert 'please run ASPECT' in caplog.text
+
+        return
+
+    def test_redshift_return_flag(self):
+
+        z_flux, z_pixel, z_flag = spec.fit.redshift(bands, z_max=2, sig_digits=3, return_flag=True)
+
+        assert np.isclose(z_flux, z_true, atol=0.001)
+        assert np.isclose(z_pixel, z_true, atol=0.001)
+        assert z_flag == 3
+
+        # No detection array
+        spec0 = lime.Spectrum(wave_array, flux_array, err_array, redshift=0)
+        assert spec0.fit.redshift(bands, z_max=2, return_flag=True) == (None, None, 0)
 
         return
 
