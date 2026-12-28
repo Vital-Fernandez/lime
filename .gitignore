@@ -1,0 +1,8 @@
+# Generated outputs of the example notebooks
+examples/doc_notebooks/0_resources/results/
+
+# Large MaNGA datacube
+examples/doc_notebooks/0_resources/spectra/manga-8626-12704-LOGCUBE.fits.gz
+
+# Test outputs
+tests/outputs/
